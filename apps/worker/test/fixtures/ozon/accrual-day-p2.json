@@ -1,0 +1,28 @@
+{
+  "accruals": [
+    {
+      "accrual_id": "acc-1002",
+      "date": "2026-11-25",
+      "unit_number": "1111-0001-1",
+      "accrued_category": "ITEM",
+      "total_amount": { "amount": "-60.00", "currency": "RUB" },
+      "item_fees": { "fees": [{ "sku": 9001, "quantity": 1, "fees": [{ "type_id": 4, "accrued": "-60.00" }] }] }
+    },
+    {
+      "accrual_id": "acc-1003",
+      "date": "2026-11-25",
+      "unit_number": "AD-CONTRACT-7",
+      "accrued_category": "NON_ITEM",
+      "total_amount": { "amount": "-100.00", "currency": "RUB" },
+      "non_item_fee": { "type_id": 5, "accrued": { "amount": "-100.00", "currency": "RUB" } }
+    },
+    {
+      "accrual_id": "acc-1004",
+      "date": "2026-11-25",
+      "accrued_category": "NON_ITEM",
+      "total_amount": { "amount": "-45.25", "currency_code": "RUB" },
+      "non_item_fee": { "type_id": 6, "accrued": -45.25 }
+    }
+  ],
+  "last_id": ""
+}

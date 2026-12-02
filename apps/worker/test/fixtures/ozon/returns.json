@@ -1,0 +1,42 @@
+{
+  "returns": [
+    {
+      "id": 70001,
+      "type": "ClientReturn",
+      "schema": "FBO",
+      "posting_number": "1111-0001-1",
+      "product": {
+        "sku": 9001,
+        "offer_id": "ART-1001",
+        "quantity": 1,
+        "price": {
+          "price": 1200,
+          "currency_code": "RUB"
+        }
+      },
+      "logistic": {
+        "return_date": "2026-11-26T12:00:00Z"
+      },
+      "visual": {
+        "change_moment": "2026-11-26T12:00:00Z"
+      }
+    },
+    {
+      "id": 70002,
+      "type": "Cancellation",
+      "schema": "FBO",
+      "posting_number": "1111-0002-1",
+      "product": {
+        "sku": 9002,
+        "quantity": 2,
+        "price": {
+          "price": 800
+        }
+      },
+      "visual": {
+        "change_moment": "2026-11-26T11:00:00Z"
+      }
+    }
+  ],
+  "has_next": false
+}

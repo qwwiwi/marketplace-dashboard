@@ -1,0 +1,19 @@
+{
+  "name": "@mpdash/queries",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./brand": "./src/brand.ts",
+    "./edge": "./src/edge.ts",
+    "./login-link": "./src/login-link.ts"
+  },
+  "dependencies": {
+    "postgres": "3.4.9",
+    "zod": "4.6.7"
+  }
+}

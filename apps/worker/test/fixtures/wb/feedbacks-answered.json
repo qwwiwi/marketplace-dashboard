@@ -1,0 +1,33 @@
+{
+ "data": {
+  "countUnanswered": 0,
+  "countArchive": 0,
+  "feedbacks": [
+   {
+    "id": "fb-2",
+    "text": "Маломерит",
+    "pros": "",
+    "cons": "",
+    "productValuation": 3,
+    "createdDate": "2026-11-25T08:00:00Z",
+    "answer": {
+     "text": "Спасибо",
+     "state": "wbRu",
+     "editable": false
+    },
+    "state": "wbRu",
+    "productDetails": {
+     "imtId": 2,
+     "nmId": 1002,
+     "productName": "Худи",
+     "supplierArticle": "ART-1002",
+     "brandName": "DemoBrand",
+     "size": "M"
+    },
+    "video": null,
+    "wasViewed": true,
+    "photoLinks": null
+   }
+  ]
+ }
+}

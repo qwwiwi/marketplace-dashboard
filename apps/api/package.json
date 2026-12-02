@@ -1,0 +1,31 @@
+{
+  "name": "@mpdash/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "api": "node src/main.ts",
+    "keys": "node src/cli.ts",
+    "openapi": "node src/gen-openapi.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@hono/zod-openapi": "1.6.3",
+    "@mpdash/queries": "0.1.0",
+    "hono": "4.13.23",
+    "jose": "6.2.18",
+    "postgres": "3.4.9",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.12",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  }
+}

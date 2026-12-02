@@ -1,0 +1,176 @@
+# mpdash vhosts for the shared-host variant (docs/deploy-shared.md). Installed by
+# deploy/shared/caddy-add.sh as /etc/caddy/sites/mpdash.caddy (0644) under ONE line
+# `import /etc/caddy/sites/*.caddy` of the main Caddyfile, validated as the caddy user before
+# `systemctl reload caddy` (reload, never restart). Touches no other vhost. Derived from
+# deploy/caddy/mpdash.caddy (same auth filters); differences: upstreams are 127.0.0.1 ports of
+# the compose project `mpdash`, OAuth for MCP is open on exact paths, web / api / mcp are live.
+# Written for Caddy 2.6.2 (the package of Ubuntu 24.04) and tested on it (deploy/shared/tests/caddy-pinned.sh).
+#
+# Upstreams (127.0.0.1 only, deploy/shared/compose.yml):
+#   18300 api-gw (Envoy -> GoTrue)   18301 api (REST)   18302 mcp   18303 web (Next.js)
+# Every upstream request carries X-Mpdash-Edge: <secret> from mpdash-edge.secret next to this file
+# (0640 root:caddy, written by caddy-add.sh from stack.env, never in git); api, mcp and web
+# answer 404 without it, so a local process cannot bypass Caddy or spoof X-Forwarded-For.
+
+# Logs of mpdash's hosts: path without the query, no Referer / apikey / Authorization /
+# Cookie, no Location / Set-Cookie of the answer (deploy/caddy/mpdash.caddy).
+(mpdash_logs) {
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "\?.*$" ""
+				request>headers>Referer delete
+				request>headers>Apikey delete
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
+			}
+		}
+	}
+	handle_errors {
+		respond "{err.status_code} {err.status_text}" {err.status_code}
+	}
+}
+
+# Forwarding headers for every upstream: exactly one client IP, canonical proto / host, none
+# of the client's own forwarding headers (the upstreams trust exactly this one hop), and the
+# edge secret. {remote_host} = the TCP peer: no proxy or CDN in front of this Caddy (DNS
+# only); Caddy 2.6.2 has no {client_ip}.
+(mpdash_fwd) {
+	header_up X-Forwarded-For {remote_host}
+	header_up X-Forwarded-Proto https
+	header_up X-Forwarded-Port 443
+	header_up -Sb-Forwarded-For
+	header_up -X-Real-Ip
+	header_up -Forwarded
+	# One line `header_up X-Mpdash-Edge <secret>`; replaces any value the client sent.
+	import mpdash-edge.secret
+}
+
+mpdash.example.com {
+	import mpdash_logs
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# `route` keeps the order below exactly as written (first match wins).
+	route {
+		# Supabase internals are never public: PostgREST, meta, removed services.
+		@blocked path /rest/v1 /rest/v1/* /pg/* /storage/* /realtime/* /functions/* /graphql/*
+		respond @blocked 404
+
+		# No public way to create a user or a session other than the web app's own login:
+		# signup, OTP, magic link, recovery, invite, resend, admin API, MFA factors.
+		@auth_closed path /auth/v1/signup* /auth/v1/otp* /auth/v1/magiclink* /auth/v1/recover* /auth/v1/invite* /auth/v1/resend* /auth/v1/admin/* /auth/v1/factors*
+		respond @auth_closed 404
+
+		# OAuth 2.1 server for MCP (docs/mcp/README.md, deploy 6): only the exact routes a
+		# browser or an MCP client needs. Everything else of it stays closed, in particular
+		# the consent API /auth/v1/oauth/authorizations* (docs/web/README.md, deploy 4: the
+		# web app calls it from inside the network after its own allowed_user check), DCR
+		# /auth/v1/oauth/clients/register, userinfo and the user's grants.
+		@oauth_metadata {
+			method GET HEAD
+			path /.well-known/oauth-authorization-server/auth/v1 /auth/v1/.well-known/oauth-authorization-server /auth/v1/.well-known/openid-configuration
+		}
+		@oauth_authorize {
+			method GET
+			path /auth/v1/oauth/authorize
+		}
+		@oauth_token {
+			method POST
+			path /auth/v1/oauth/token
+		}
+		reverse_proxy @oauth_metadata 127.0.0.1:18300 {
+			import mpdash_fwd
+			header_up X-Forwarded-Host mpdash.example.com
+		}
+		reverse_proxy @oauth_authorize 127.0.0.1:18300 {
+			import mpdash_fwd
+			header_up X-Forwarded-Host mpdash.example.com
+		}
+		reverse_proxy @oauth_token 127.0.0.1:18300 {
+			import mpdash_fwd
+			header_up X-Forwarded-Host mpdash.example.com
+		}
+		@auth_oauth_rest path /auth/v1/oauth /auth/v1/oauth/* /auth/v1/user/oauth* /auth/v1/.well-known/oauth-authorization-server* /auth/v1/.well-known/openid-configuration* /.well-known/oauth-authorization-server*
+		respond @auth_oauth_rest 404
+
+		# Password grant from outside: closed. ENABLE_EMAIL_SIGNUP=true turns the grant on
+		# inside GoTrue for the web app (inside the network), so this filter is the only
+		# layer for the outside and must stay (deploy/caddy/mpdash.caddy, same rules).
+		# The raw query must be exactly grant_type=refresh_token or grant_type=pkce: on Caddy
+		# 2.6.2 the `query` matcher looks at the first value only, so a repeated or encoded
+		# grant_type would slip through it. JSON bodies only (no form-encoded grant_type).
+		@auth_token_form {
+			path /auth/v1/token /auth/v1/token/
+			header_regexp Content-Type (?i)(form|multipart)
+		}
+		respond @auth_token_form 404
+		@auth_token_other {
+			path /auth/v1/token /auth/v1/token/
+			not {
+				expression `{query}.matches('^grant_type=(refresh_token|pkce)$')`
+				header Content-Type application/json*
+			}
+		}
+		respond @auth_token_other 404
+		@auth_user_write {
+			path /auth/v1/user /auth/v1/user/ /auth/v1/user/*
+			not method GET HEAD
+		}
+		respond @auth_user_write 404
+
+		# Auth: health, verify, refresh / PKCE tokens, JWKS, user read.
+		@auth path /auth/v1/*
+		reverse_proxy @auth 127.0.0.1:18300 {
+			import mpdash_fwd
+			header_up X-Forwarded-Host mpdash.example.com
+		}
+
+		# REST API (read-only, keys) and its docs.
+		@api path /api /api/*
+		reverse_proxy @api 127.0.0.1:18301 {
+			import mpdash_fwd
+			header_up X-Forwarded-Host mpdash.example.com
+		}
+
+		# Everything else: the web app (Next.js compares the Origin of server actions with
+		# X-Forwarded-Host).
+		reverse_proxy 127.0.0.1:18303 {
+			import mpdash_fwd
+			header_up X-Forwarded-Host mpdash.example.com
+		}
+	}
+}
+
+mpdash-mcp.example.com {
+	import mpdash_logs
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	# Second limit after the MCP server's own (docs/mcp/README.md). A declared body over the
+	# limit gets 413 before proxying (Caddy 2.6.2 would answer 502 from request_body); a
+	# chunked one is cut by request_body.
+	request_body {
+		max_size 64KB
+	}
+	route {
+		@mcp_too_big header_regexp Content-Length ^(6400[1-9]|640[1-9][0-9]|64[1-9][0-9]{2}|6[5-9][0-9]{3}|[7-9][0-9]{4}|[1-9][0-9]{5,})$
+		respond @mcp_too_big 413
+		@mcp path /mcp /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp
+		reverse_proxy @mcp 127.0.0.1:18302 {
+			import mpdash_fwd
+			header_up X-Forwarded-Host mpdash-mcp.example.com
+		}
+		respond 404
+	}
+}

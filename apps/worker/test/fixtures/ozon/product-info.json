@@ -1,0 +1,33 @@
+{
+  "items": [
+    {
+      "id": 501,
+      "offer_id": "ART-1001",
+      "name": "Футболка",
+      "sku": 9001,
+      "sources": [
+        {
+          "sku": 9001,
+          "source": "sds"
+        }
+      ],
+      "is_archived": false
+    },
+    {
+      "id": 502,
+      "offer_id": "ART-2002",
+      "name": "Кепка",
+      "sources": [
+        {
+          "sku": 9002,
+          "source": "sds"
+        },
+        {
+          "sku": 9012,
+          "source": "fbs"
+        }
+      ],
+      "is_archived": false
+    }
+  ]
+}

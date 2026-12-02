@@ -1,0 +1,21 @@
+#!/usr/sbin/nft -f
+# mpdash M1: UID 1002 (mpdash: its rootless dockerd, slirp4netns and
+# scripts) must not reach the private listeners of the neighbour on this host. Only needed when
+# preflight.sh finds such a listener reachable from UID 1002.
+#
+# Its own table `inet mpdash_m1`: no other table, chain or rule of the host is read or changed;
+# the rule matches only sockets of UID 1002 (neighbour itself is never matched).
+# Template: deploy/root/phase1-system.sh egress replaces @NB_ADDRS4@ (comma-separated IPv4
+# private addresses of neighbour from phase 0, ss.txt) and @NB_PORTS@ (comma-separated ports)
+# from /root/mpdash-m1/config.env, checks the result with `nft -c -f` and loads it with the
+# unit mpdash-m1-egress.service. Rollback: stop the unit (it deletes exactly this table).
+# Idempotent: loading the file again replaces the table instead of adding rules twice.
+table inet mpdash_m1
+delete table inet mpdash_m1
+table inet mpdash_m1 {
+	chain output {
+		type filter hook output priority 0; policy accept;
+		meta skuid 1002 ip daddr { 127.0.0.0/8, @NB_ADDRS4@ } tcp dport { @NB_PORTS@ } reject with tcp reset
+		meta skuid 1002 ip6 daddr ::1 tcp dport { @NB_PORTS@ } reject with tcp reset
+	}
+}

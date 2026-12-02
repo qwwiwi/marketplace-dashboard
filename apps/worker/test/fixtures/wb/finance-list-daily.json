@@ -1,0 +1,36 @@
+[
+ {
+  "reportId": 501,
+  "dateFrom": "2026-11-16",
+  "dateTo": "2026-11-16",
+  "createDate": "2026-11-23",
+  "currency": "RUB",
+  "reportType": 1,
+  "retailAmountSum": "1500.00",
+  "forPaySum": "1270.75",
+  "deliveryServiceSum": "0",
+  "paidStorageSum": "0",
+  "paidAcceptanceSum": "0",
+  "deductionSum": "0",
+  "penaltySum": "0",
+  "additionalPaymentSum": "0",
+  "bankPaymentSum": "0"
+ },
+ {
+  "reportId": 502,
+  "dateFrom": "2026-11-17",
+  "dateTo": "2026-11-17",
+  "createDate": "2026-11-23",
+  "currency": "RUB",
+  "reportType": 1,
+  "retailAmountSum": "1000.00",
+  "forPaySum": "849.60",
+  "deliveryServiceSum": "0",
+  "paidStorageSum": "0",
+  "paidAcceptanceSum": "0",
+  "deductionSum": "0",
+  "penaltySum": "0",
+  "additionalPaymentSum": "0",
+  "bankPaymentSum": "0"
+ }
+]

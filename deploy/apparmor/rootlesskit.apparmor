@@ -1,0 +1,15 @@
+# AppArmor profile for rootlesskit of the rootless Docker of mpdash (Ubuntu 24.04+
+# restricts unprivileged user namespaces). Template: root renders it ONLY from its own copy
+# in /root/mpdash-m1/stage, checked by sha256 against the reviewed commit, never from a file
+# written by the installer (docs/deploy-rootless.md, phase 2). @ROOTLESSKIT@ is the real
+# path of the packaged binary (root:root), @NAME@ the file name under /etc/apparmor.d/.
+# Loaded with `apparmor_parser -a` (add only): an already loaded profile of that name is
+# never replaced.
+abi <abi/4.0>,
+include <tunables/global>
+
+@ROOTLESSKIT@ flags=(unconfined) {
+  userns,
+
+  include if exists <local/@NAME@>
+}

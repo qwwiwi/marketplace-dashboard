@@ -1,0 +1,40 @@
+{
+  "postings": [
+    {
+      "posting_number": "2222-0001-1",
+      "status": "awaiting_deliver",
+      "in_process_at": "2026-11-26T21:30:00Z",
+      "products": [
+        {
+          "sku": 9001,
+          "offer_id": "ART-1001",
+          "quantity": 1,
+          "price": "1150.00"
+        },
+        {
+          "sku": 9001,
+          "offer_id": "ART-1001",
+          "quantity": 1,
+          "price": "1150.00"
+        }
+      ],
+      "analytics_data": {
+        "region": "Казань",
+        "warehouse_name": "Склад продавца"
+      },
+      "customer": {
+        "name": "PIINAMEMARKER Иван",
+        "phone": "+70000000000PIIPHONEMARKER",
+        "address": {
+          "address_tail": "PIIADDRESSMARKER ул. Тестовая, 1"
+        }
+      },
+      "addressee": {
+        "name": "PIINAMEMARKER Иван",
+        "phone": "+70000000000PIIPHONEMARKER"
+      }
+    }
+  ],
+  "cursor": "",
+  "has_next": false
+}

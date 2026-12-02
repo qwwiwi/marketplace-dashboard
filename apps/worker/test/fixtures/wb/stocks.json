@@ -1,0 +1,36 @@
+{
+ "data": {
+  "items": [
+   {
+    "nmId": 1001,
+    "chrtId": 5001,
+    "warehouseId": 507,
+    "warehouseName": "Коледино",
+    "regionName": "Центральный",
+    "quantity": 10,
+    "inWayToClient": 2,
+    "inWayFromClient": 1
+   },
+   {
+    "nmId": 1001,
+    "chrtId": 5003,
+    "warehouseId": 507,
+    "warehouseName": "Коледино",
+    "regionName": "Центральный",
+    "quantity": 5,
+    "inWayToClient": 0,
+    "inWayFromClient": 0
+   },
+   {
+    "nmId": 1002,
+    "chrtId": 5002,
+    "warehouseId": 120762,
+    "warehouseName": "Электросталь",
+    "regionName": "Центральный",
+    "quantity": 7,
+    "inWayToClient": 1,
+    "inWayFromClient": 0
+   }
+  ]
+ }
+}

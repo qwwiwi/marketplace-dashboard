@@ -1,0 +1,66 @@
+{
+ "cards": [
+  {
+   "nmID": 1001,
+   "imtID": 1,
+   "nmUUID": "u1",
+   "subjectID": 1,
+   "subjectName": "Футболки",
+   "vendorCode": "ART-1001",
+   "brand": "DemoBrand",
+   "title": "Футболка",
+   "description": "",
+   "sizes": [
+    {
+     "chrtID": 5001,
+     "techSize": "M",
+     "skus": [
+      "2000000000011"
+     ]
+    },
+    {
+     "chrtID": 5003,
+     "techSize": "L",
+     "skus": [
+      "2000000000035"
+     ]
+    }
+   ],
+   "photos": [],
+   "dimensions": {},
+   "characteristics": [],
+   "createdAt": "2026-10-01T10:00:00Z",
+   "updatedAt": "2026-11-20T10:00:00Z"
+  },
+  {
+   "nmID": 1002,
+   "imtID": 2,
+   "nmUUID": "u2",
+   "subjectID": 2,
+   "subjectName": "Худи",
+   "vendorCode": "ART-1002",
+   "brand": "DemoBrand",
+   "title": "Худи",
+   "description": "",
+   "sizes": [
+    {
+     "chrtID": 5002,
+     "techSize": "M",
+     "skus": [
+      "2000000000028"
+     ]
+    }
+   ],
+   "photos": [],
+   "dimensions": {},
+   "characteristics": [],
+   "createdAt": "2026-10-01T10:00:00Z",
+   "updatedAt": "2026-11-21T10:00:00Z"
+  }
+ ],
+ "cursor": {
+  "updatedAt": "2026-11-21T10:00:00Z",
+  "nmID": 1002,
+  "total": 2
+ }
+}

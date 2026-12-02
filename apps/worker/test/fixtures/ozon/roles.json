@@ -1,0 +1,8 @@
+{
+  "expires_at": "2027-03-31T00:00:00Z",
+  "roles": [
+    {
+      "name": "Admin read only"
+    }
+  ]
+}

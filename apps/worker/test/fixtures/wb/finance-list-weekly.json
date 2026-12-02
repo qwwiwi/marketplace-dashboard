@@ -1,0 +1,19 @@
+[
+ {
+  "reportId": 900,
+  "dateFrom": "2026-11-16",
+  "dateTo": "2026-11-22",
+  "createDate": "2026-11-23",
+  "currency": "RUB",
+  "reportType": 1,
+  "retailAmountSum": "2500.00",
+  "forPaySum": "2120.35",
+  "deliveryServiceSum": "0",
+  "paidStorageSum": "0",
+  "paidAcceptanceSum": "0",
+  "deductionSum": "0",
+  "penaltySum": "0",
+  "additionalPaymentSum": "0",
+  "bankPaymentSum": "0"
+ }
+]

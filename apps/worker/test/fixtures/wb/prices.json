@@ -1,0 +1,47 @@
+{
+ "data": {
+  "listGoods": [
+   {
+    "nmID": 1001,
+    "vendorCode": "ART-1001",
+    "sizes": [
+     {
+      "sizeID": 5001,
+      "price": 1250,
+      "discountedPrice": 1000,
+      "clubDiscountedPrice": 950,
+      "techSizeName": "M"
+     },
+     {
+      "sizeID": 5003,
+      "price": 1300,
+      "discountedPrice": 1040,
+      "clubDiscountedPrice": 990,
+      "techSizeName": "L"
+     }
+    ],
+    "currencyIsoCode4217": "RUB",
+    "discount": 20,
+    "clubDiscount": 5,
+    "editableSizePrice": true
+   },
+   {
+    "nmID": 1002,
+    "vendorCode": "ART-1002",
+    "sizes": [
+     {
+      "sizeID": 5002,
+      "price": 2500,
+      "discountedPrice": 2000,
+      "clubDiscountedPrice": 1900,
+      "techSizeName": "M"
+     }
+    ],
+    "currencyIsoCode4217": "RUB",
+    "discount": 20,
+    "clubDiscount": 5,
+    "editableSizePrice": false
+   }
+  ]
+ }
+}

@@ -1,0 +1,23 @@
+{
+  "accruals": [
+    {
+      "accrual_id": "acc-1001",
+      "date": "2026-11-25",
+      "unit_number": "1111-0001-1",
+      "accrued_category": "POSTING",
+      "total_amount": { "amount": "944.50", "currency": "RUB" },
+      "posting": {
+        "delivery_schema": "FBO",
+        "products": [
+          {
+            "sku": 9001,
+            "quantity": 1,
+            "commission": { "sale_amount": "1200.00", "sale_commission": "180.50", "sale_price": "1200.00", "seller_price": "1500.00" }
+          }
+        ],
+        "delivery": { "services": [{ "type_id": 3, "accrued": { "amount": "-75.00", "currency": "RUB" } }] }
+      }
+    }
+  ],
+  "last_id": "abc"
+}

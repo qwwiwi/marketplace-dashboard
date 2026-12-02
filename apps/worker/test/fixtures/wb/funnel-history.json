@@ -1,0 +1,69 @@
+{
+ "data": [
+  {
+   "product": {
+    "nmId": 1001,
+    "title": "Футболка",
+    "vendorCode": "ART-1001",
+    "brandName": "DemoBrand",
+    "subjectId": 1,
+    "subjectName": "Футболки"
+   },
+   "history": [
+    {
+     "date": "2026-11-26",
+     "openCount": 120,
+     "cartCount": 12,
+     "orderCount": 3,
+     "orderSum": 3000,
+     "buyoutCount": 1,
+     "buyoutSum": 1000,
+     "buyoutPercent": 33,
+     "addToCartConversion": 10,
+     "cartToOrderConversion": 25,
+     "addToWishlistCount": 4
+    },
+    {
+     "date": "2026-11-27",
+     "openCount": 80,
+     "cartCount": 8,
+     "orderCount": 1,
+     "orderSum": 1000,
+     "buyoutCount": 0,
+     "buyoutSum": 0,
+     "buyoutPercent": 0,
+     "addToCartConversion": 10,
+     "cartToOrderConversion": 12,
+     "addToWishlistCount": 1
+    }
+   ],
+   "currency": "RUB"
+  },
+  {
+   "product": {
+    "nmId": 1002,
+    "title": "Худи",
+    "vendorCode": "ART-1002",
+    "brandName": "DemoBrand",
+    "subjectId": 2,
+    "subjectName": "Худи"
+   },
+   "history": [
+    {
+     "date": "2026-11-26",
+     "openCount": 50,
+     "cartCount": 5,
+     "orderCount": 1,
+     "orderSum": 2000,
+     "buyoutCount": 0,
+     "buyoutSum": 0,
+     "buyoutPercent": 0,
+     "addToCartConversion": 10,
+     "cartToOrderConversion": 20,
+     "addToWishlistCount": 0
+    }
+   ],
+   "currency": "RUB"
+  }
+ ]
+}

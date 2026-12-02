@@ -1,0 +1,23 @@
+{
+  "list": [
+    {
+      "id": "111",
+      "title": "Трафареты: футболка",
+      "state": "CAMPAIGN_STATE_RUNNING",
+      "advObjectType": "SKU",
+      "PaymentType": "CPC",
+      "createdAt": "2026-10-01T10:00:00Z",
+      "updatedAt": "2026-11-20T10:00:00Z"
+    },
+    {
+      "id": "112",
+      "title": "Поиск",
+      "state": "CAMPAIGN_STATE_STOPPED",
+      "advObjectType": "SEARCH_PROMO",
+      "PaymentType": "CPO",
+      "createdAt": "2026-10-05T10:00:00Z",
+      "updatedAt": "2026-11-26T18:00:00Z"
+    }
+  ],
+  "total": 2
+}

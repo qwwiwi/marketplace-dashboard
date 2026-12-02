@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Enable once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+echo "pre-push: scripts/check.sh"
+"$(git rev-parse --show-toplevel)/scripts/check.sh"

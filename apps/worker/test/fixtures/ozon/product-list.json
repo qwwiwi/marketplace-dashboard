@@ -1,0 +1,18 @@
+{
+  "result": {
+    "items": [
+      {
+        "product_id": 501,
+        "offer_id": "ART-1001",
+        "archived": false
+      },
+      {
+        "product_id": 502,
+        "offer_id": "ART-2002",
+        "archived": false
+      }
+    ],
+    "total_items": 2,
+    "last_id": "WzUwMl0="
+  }
+}

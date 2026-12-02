@@ -1,0 +1,21 @@
+# ~/.config/systemd/user/mpdash-backup.service (user mpdash)
+[Unit]
+Description=mpdash analytics – nightly pg_dump with rotation
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/app
+Environment=DOCKER_HOST=unix://%t/docker.sock
+# Plain dumps while there is no age recipient; backup.sh encrypts
+# as soon as ~/.secrets/mpdash/backup-age-recipients.txt and `age` exist.
+Environment=MPDASH_BACKUP_ALLOW_PLAIN=1
+# 7 nightly dumps = 7 days.
+Environment=MPDASH_BACKUP_KEEP=7
+# neighbour shares the server: the backup yields CPU and disk to everything else. pg_dump
+# itself runs in the db container (niced there, lib.sh); its disk I/O is bounded by the
+# IOWeight of user-1002.slice (docs/deploy-rootless.md, phase 1).
+Nice=10
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+ExecStart=%h/app/deploy/scripts/backup.sh

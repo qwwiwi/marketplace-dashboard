@@ -1,0 +1,72 @@
+{
+  "comment": "Schedule of the worker, Moscow time (docs/architecture.md 3.2, docs/apis/wildberries.md 11, ozon-seller.md 9, ozon-performance.md 4). Jobs of one entry run in order; Ozon products go first at night (other Ozon jobs find products by sku), marts after all data.",
+  "entries": [
+    {
+      "cron": "5 * * * *",
+      "mode": "hourly",
+      "jobs": [
+        { "job": "wb.orders" },
+        { "job": "wb.sales" },
+        { "job": "wb.order_feed" },
+        { "job": "wb.stocks" },
+        { "job": "wb.ads" },
+        { "job": "ozon.postings_fbo", "days": 3 },
+        { "job": "ozon.postings_fbs", "days": 3 },
+        { "job": "ozon.stocks" },
+        { "job": "ozon_perf.ads", "days": 2 },
+        { "job": "mart.recompute", "days": 3 }
+      ]
+    },
+    {
+      "cron": "35 */2 * * *",
+      "mode": "hourly",
+      "jobs": [{ "job": "wb.funnel", "days": 3 }]
+    },
+    {
+      "cron": "30 3 * * *",
+      "mode": "nightly",
+      "jobs": [
+        { "job": "ops.check_keys" },
+        { "job": "ozon.key_expiry" },
+        { "job": "wb.cards" },
+        { "job": "ozon.products" },
+        { "job": "wb.finance", "days": 14, "period": "daily" },
+        { "job": "wb.sales", "days": 3 },
+        { "job": "wb.funnel", "days": 7 },
+        { "job": "wb.ads", "days": 14 },
+        { "job": "wb.ad_costs", "days": 31 },
+        { "job": "wb.storage", "days": 8 },
+        { "job": "wb.returns", "days": 2 },
+        { "job": "wb.prices" },
+        { "job": "wb.feedbacks", "days": 2 },
+        { "job": "ozon.postings_fbo", "days": 30 },
+        { "job": "ozon.postings_fbs", "days": 30 },
+        { "job": "ozon.analytics", "days": 8 },
+        { "job": "ozon.finance", "days": 14 },
+        { "job": "ozon.prices" },
+        { "job": "ozon.returns", "days": 14 },
+        { "job": "ozon.reviews", "days": 14 },
+        { "job": "ozon_perf.ads", "days": 14 },
+        { "job": "mart.recompute", "days": 35 },
+        { "job": "ops.raw_cleanup" },
+        { "job": "qa.wb_finance_week" },
+        { "job": "qa.mart_gaps" },
+        { "job": "qa.stocks_fresh" },
+        { "job": "qa.key_expiry" }
+      ]
+    },
+    {
+      "cron": "0 5 * * 1",
+      "mode": "nightly",
+      "jobs": [
+        { "job": "wb.finance", "days": 35, "period": "weekly" },
+        { "job": "qa.wb_finance_week" }
+      ]
+    },
+    {
+      "cron": "0 6 5 * *",
+      "mode": "nightly",
+      "jobs": [{ "job": "ozon.realization" }]
+    }
+  ]
+}

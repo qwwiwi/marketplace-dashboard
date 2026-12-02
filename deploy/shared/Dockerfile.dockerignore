@@ -1,0 +1,15 @@
+# Build context = repository root (deploy/shared/build-images.sh). Only sources go in.
+**/node_modules
+**/.next
+**/test-results
+.git
+.githooks
+deploy
+docs
+brand
+scripts
+**/*.env
+**/.env*
+**/secrets
+**/*.key
+**/*.pem

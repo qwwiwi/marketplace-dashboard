@@ -1,0 +1,570 @@
+# mpdash – the whole stack as ONE compose project `mpdash` on the SYSTEM Docker daemon of the
+# host (docs/deploy-shared.md). The rootless variant (deploy/compose.yml + deploy/root/*) needs
+# apt, AppArmor and nftables on the host.
+#
+# Rules of this file (checked by deploy/shared/tests/test-compose-static.sh in check.sh):
+#   - nothing system-wide: no privileged, no host network, no docker.sock, no host PID/IPC,
+#     no devices, no capabilities added; cap_drop ALL everywhere except db (its entrypoint
+#     chowns the data dir and drops to postgres itself);
+#   - published ports ONLY on 127.0.0.1, ONLY for Caddy: 18300 api-gw (auth), 18301 api,
+#     18302 mcp, 18303 web;
+#   - networks: `internal` (internal: true) for everything, `edge` (no masquerade = no route
+#     out) only for the four services Caddy talks to (Docker publishes no port of a container
+#     that is only on an internal network), `egress` only for the worker (WB / Ozon) and the
+#     bot (api.telegram.org);
+#   - every service: cpus, mem_limit (= memswap_limit), pids_limit, restart unless-stopped
+#     (one-off `migrate`: "no"), json-file logs with rotation, no-new-privileges;
+#     total of the long-running services ≤ 3 CPU and ≤ 5 GiB (now 2.9 CPU, 3808 MiB);
+#   - read-only root file system except db (Postgres writes its run dir and config) and
+#     api-gw (its entrypoint renders /etc/envoy/lds.yaml);
+#   - upstream images pinned by digest (same as deploy/compose.yml); the app image
+#     `mpdash-app` is built off-host (deploy/shared/build-images.sh), loaded with
+#     `docker load`, never pulled (pull_policy: never);
+#   - data and secrets under /srv/mpdash (root 0700). Secret files are bind-mounted by compose
+#     with their host owner and mode: each one is 0600 and owned by the uid of the one
+#     service that reads it (worker 10001, api 10002, mcp 10003, web 10004, bot 10005; up.sh);
+#     web reads its own copy of the bot token (web-telegram-bot.token).
+#   - variables come from /srv/mpdash/secrets/stack.env (--env-file, deploy/shared/lib.sh).
+#
+# CPU / memory budget:  db 1.0/1536  auth 0.25/192  rest 0.1/96  api-gw 0.25/192
+#   worker 0.35/512  api 0.25/384  mcp 0.25/256  web 0.4/512  bot 0.05/128 = 2.9 CPU, 3808 MiB
+#   migrate (one-off, profile ops) 0.1/256                                 = 3.0 CPU, 4064 MiB
+
+name: mpdash
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-app-env: &app-env
+  MPDASH_DB_HOST: db
+  MPDASH_DB_PORT: ${POSTGRES_PORT}
+  MPDASH_DB_NAME: ${POSTGRES_DB}
+  MPDASH_AUTH_ISSUER: https://${MPDASH_WEB_DOMAIN:?}/auth/v1
+  MPDASH_AUTH_JWKS_URL: http://auth:9999/.well-known/jwks.json
+  NODE_ENV: production
+  HOME: /tmp
+
+services:
+
+  db:
+    image: supabase/postgres:17.6.1.136@sha256:f371b5f3f2ac0a05703f33d6e6134515fb2498cab708fb948a0aeb7481467c00
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 1.0
+    pids_limit: 256
+    security_opt:
+      - "no-new-privileges:true"
+    shm_size: 256m
+    networks:
+      - internal
+    volumes:
+      - ../supabase/volumes/db/roles.sql:/docker-entrypoint-initdb.d/init-scripts/99-roles.sql:ro
+      - ../supabase/volumes/db/jwt.sql:/docker-entrypoint-initdb.d/init-scripts/99-jwt.sql:ro
+      # Upstream pg_hba plus: superuser and internal roles rejected over the network
+      - ../supabase/volumes/db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - type: bind
+        source: ${MPDASH_DATA_DIR}/db
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MPDASH_DATA_DIR}/db-config
+        target: /etc/postgresql-custom
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      PGPORT: ${POSTGRES_PORT}
+      POSTGRES_PORT: ${POSTGRES_PORT}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      AUTH_ADMIN_DB_PASSWORD: ${AUTH_ADMIN_DB_PASSWORD}
+      AUTHENTICATOR_DB_PASSWORD: ${AUTHENTICATOR_DB_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+      POSTGRES_DB: ${POSTGRES_DB}
+      JWT_EXP: ${JWT_EXPIRY}
+    command:
+      [
+        "postgres",
+        "-c", "config_file=/etc/postgresql/postgresql.conf",
+        "-c", "shared_buffers=384MB",
+        "-c", "max_connections=60",
+        # Shared disk with the neighbour: WAL stays bounded, no archiving, no kept segments.
+        "-c", "max_wal_size=1GB",
+        "-c", "wal_keep_size=0",
+        "-c", "archive_mode=off",
+        # No statement text in the server log (deploy/compose.yml).
+        "-c", "log_statement=none",
+        "-c", "log_min_error_statement=panic",
+        "-c", "log_min_duration_statement=-1",
+        "-c", "log_min_duration_sample=-1",
+        "-c", "log_statement_sample_rate=0",
+        "-c", "pg_stat_statements.track_utility=off",
+        "-c", "pgaudit.log=none"
+      ]
+
+  auth:
+    image: supabase/gotrue:v2.199.0@sha256:85c8323c05854ba911a8b2968c513e7e1b4cf7ebf75a30124ae923e7127cf01f
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.25
+    pids_limit: 128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9999/health"]
+      timeout: 5s
+      interval: 5s
+      retries: 3
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: https://${MPDASH_WEB_DOMAIN:?}/auth/v1
+      # Client IP for rate limits: Caddy sets exactly one client IP in X-Forwarded-For.
+      GOTRUE_RATE_LIMIT_HEADER: X-Forwarded-For
+
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${AUTH_ADMIN_DB_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
+      GOTRUE_DB_MAX_POOL_SIZE: 10
+      GOTRUE_DB_MAX_IDLE_POOL_SIZE: 10
+
+      GOTRUE_SITE_URL: https://${MPDASH_WEB_DOMAIN:?}
+      GOTRUE_URI_ALLOW_LIST: https://${MPDASH_WEB_DOMAIN:?}/**
+      # Registration stays closed (DISABLE_SIGNUP=true): accounts come from the admin API.
+      GOTRUE_DISABLE_SIGNUP: ${DISABLE_SIGNUP}
+
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_EXP: ${JWT_EXPIRY}
+      GOTRUE_JWT_SECRET: ${JWT_SECRET}
+      GOTRUE_JWT_KEYS: ${JWT_KEYS}
+      GOTRUE_JWT_ISSUER: https://${MPDASH_WEB_DOMAIN:?}/auth/v1
+
+      # Password login (docs/web/README.md, deploy note 6, option a): ENABLE_EMAIL_SIGNUP=true
+      # with DISABLE_SIGNUP=true. The password grant is closed from outside by Caddy
+      # (deploy/shared/caddy/mpdash.caddy); the web app logs in over api-gw inside the network.
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: ${ENABLE_EMAIL_SIGNUP}
+      GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED: "false"
+      GOTRUE_MAILER_AUTOCONFIRM: ${ENABLE_EMAIL_AUTOCONFIRM}
+      GOTRUE_EXTERNAL_PHONE_ENABLED: "false"
+      GOTRUE_SMS_AUTOCONFIRM: "false"
+      GOTRUE_MAILER_URLPATHS_INVITE: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_CONFIRMATION: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_RECOVERY: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_EMAIL_CHANGE: /auth/v1/verify
+
+      # OAuth 2.1 server for MCP (docs/mcp/README.md, deploy 3). DCR stays off.
+      GOTRUE_OAUTH_SERVER_ENABLED: ${OAUTH_SERVER_ENABLED}
+      GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH: ${OAUTH_SERVER_AUTHORIZATION_PATH}
+      GOTRUE_OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION: ${OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION}
+      # Access token hook (migrations 0017/0018): `false` until seed-access.sh hook-check
+      # passes (docs/mcp/README.md, deploy 2), then `true` in stack.env and up.sh again.
+      GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN_ENABLED: ${MCP_HOOK_ENABLED}
+      GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN_URI: pg-functions://postgres/app/mcp_access_token_hook
+
+  rest:
+    # Kept because the gateway config routes to it; Caddy answers 404 on /rest/v1/*.
+    image: postgrest/postgrest:v14.18@sha256:c7cd7e265a85b05248abf53f4473fcec7e327c282d0bd0cf60f1551996d09fcf
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: 0.1
+    pids_limit: 64
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - internal
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "postgrest", "--ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${AUTHENTICATOR_DB_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
+      PGRST_DB_SCHEMAS: ${PGRST_DB_SCHEMAS}
+      PGRST_DB_MAX_ROWS: 1000
+      PGRST_DB_POOL: 2
+      PGRST_DB_EXTRA_SEARCH_PATH: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_ADMIN_SERVER_PORT: 3001
+      PGRST_ADMIN_SERVER_HOST: localhost
+      PGRST_JWT_SECRET: ${JWT_JWKS}
+      PGRST_APP_SETTINGS_JWT_EXP: ${JWT_EXPIRY}
+    command: ["postgrest"]
+
+  api-gw:
+    image: envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.25
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      auth:
+        condition: service_healthy
+    networks:
+      internal:
+        aliases:
+          - envoy
+          - kong
+      edge: {}
+    ports:
+      - "127.0.0.1:18300:8080"
+    dns_opt:
+      - ndots:1
+    dns_search: .
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c '</dev/tcp/127.0.0.1/8080' && timeout 1 bash -c '</dev/tcp/127.0.0.1/8000' && timeout 1 bash -c '</dev/tcp/127.0.0.1/8001'"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    volumes:
+      - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ../supabase/volumes/api/envoy/cds.yaml:/etc/envoy/cds.yaml:ro
+      - ../supabase/volumes/api/envoy/lds.template.yaml:/etc/envoy/lds.template.yaml:ro
+      - ../supabase/volumes/api/envoy/docker-entrypoint.sh:/docker-entrypoint.sh:ro
+    environment:
+      ANON_KEY: ${ANON_KEY}
+      SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY}
+      SUPABASE_PUBLISHABLE_KEY: ""
+      SUPABASE_SECRET_KEY: ""
+      ANON_KEY_ASYMMETRIC: ${ANON_KEY_ASYMMETRIC}
+      SERVICE_ROLE_KEY_ASYMMETRIC: ${SERVICE_ROLE_KEY_ASYMMETRIC}
+      SUPABASE_PUBLIC_URL: https://${MPDASH_WEB_DOMAIN:?}
+      DASHBOARD_USERNAME: ${DASHBOARD_USERNAME}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD}
+    entrypoint: ["/bin/sh", "/docker-entrypoint.sh"]
+
+  worker:
+    image: mpdash-app:${MPDASH_APP_TAG}
+    pull_policy: never
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 0.35
+    pids_limit: 128
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      db:
+        condition: service_healthy
+    # Route out (WB / Ozon), shared with the bot. mpdash-fw keeps both off the host's own services;
+    # which internet hosts they may reach is their own allowlist (there is no egress filter on the host).
+    networks:
+      - internal
+      - egress
+    working_dir: /app
+    command: ["node", "apps/worker/src/main.ts", "run"]
+    environment:
+      <<: *app-env
+      MPDASH_DB_USER: mpdash_sync
+      # Big answers (wb.orders) do not fit the default V8 heap; heap cap under mem_limit.
+      NODE_OPTIONS: --max-old-space-size=1200
+    secrets:
+      - db-mpdash_sync.password
+      - wildberries-api.key
+      - ozon-seller-api.env
+      - ozon-performance-api.env
+
+  # One-off: `docker compose run --rm migrate` (up.sh). Shares the network namespace of db
+  # and connects to 127.0.0.1, where pg_hba trusts the superuser; over the compose network
+  # supabase_admin is rejected. Never started by `up`.
+  migrate:
+    image: mpdash-app:${MPDASH_APP_TAG}
+    pull_policy: never
+    profiles: [ops]
+    restart: "no"
+    logging: *default-logging
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.1
+    pids_limit: 64
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    network_mode: "service:db"
+    working_dir: /app
+    entrypoint: ["node", "apps/worker/src/main.ts"]
+    command: ["migrate"]
+    environment:
+      <<: *app-env
+      MPDASH_DB_HOST: 127.0.0.1
+    secrets:
+      - db-supabase_admin.password
+
+  api:
+    image: mpdash-app:${MPDASH_APP_TAG}
+    pull_policy: never
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 0.25
+    pids_limit: 128
+    user: "10002:10002"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      db:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+    networks:
+      - internal
+      - edge
+    ports:
+      - "127.0.0.1:18301:8080"
+    working_dir: /app
+    command: ["node", "apps/api/src/main.ts"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(8080, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    environment:
+      <<: *app-env
+      MPDASH_DB_USER: mpdash_read
+      # Caddy's X-Mpdash-Edge (caddy-add.sh); requests without it get 404.
+      MPDASH_EDGE_SECRET: ${MPDASH_EDGE_SECRET:?MPDASH_EDGE_SECRET missing in stack.env}
+      MPDASH_API_HOST: 0.0.0.0
+      MPDASH_API_PORT: 8080
+      # Only Caddy is meant to connect (127.0.0.1:18301); it sets X-Forwarded-For.
+      MPDASH_API_TRUST_PROXY: "1"
+    secrets:
+      - db-mpdash_read.password
+
+  mcp:
+    image: mpdash-app:${MPDASH_APP_TAG}
+    pull_policy: never
+    # Started only when MPDASH_MCP_ALLOWED_USERS is set in stack.env (up.sh adds --profile mcp).
+    profiles: [mcp]
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.25
+    pids_limit: 128
+    user: "10003:10003"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      db:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+    networks:
+      - internal
+      - edge
+    ports:
+      - "127.0.0.1:18302:8080"
+    working_dir: /app
+    command: ["node", "apps/mcp/src/main.ts"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(8080, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    environment:
+      <<: *app-env
+      MPDASH_DB_USER: mpdash_mcp
+      MPDASH_EDGE_SECRET: ${MPDASH_EDGE_SECRET:?MPDASH_EDGE_SECRET missing in stack.env}
+      MPDASH_MCP_HOST: 0.0.0.0
+      MPDASH_MCP_PORT: 8080
+      MPDASH_MCP_TRUST_PROXY: "1"
+      MPDASH_MCP_ALLOWED_USERS: ${MPDASH_MCP_ALLOWED_USERS}
+      MPDASH_MCP_RESOURCE: https://${MPDASH_MCP_DOMAIN:?}/mcp
+      MPDASH_MCP_DOCS_URL: https://${MPDASH_WEB_DOMAIN:?}/api/docs
+      MPDASH_MCP_LOG_KEY_FILE: /run/secrets/mcp-log.key
+    secrets:
+      - db-mpdash_mcp.password
+      - mcp-log.key
+
+  web:
+    image: mpdash-app:${MPDASH_APP_TAG}
+    pull_policy: never
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.4
+    pids_limit: 256
+    user: "10004:10004"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      db:
+        condition: service_healthy
+      api-gw:
+        condition: service_healthy
+    networks:
+      - internal
+      - edge
+    ports:
+      - "127.0.0.1:18303:3000"
+    working_dir: /app/web
+    command: ["node", "apps/web/server.js"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(3000, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    environment:
+      <<: *app-env
+      NEXT_TELEMETRY_DISABLED: "1"
+      HOSTNAME: 0.0.0.0
+      PORT: 3000
+      MPDASH_DB_USER: mpdash_app
+      MPDASH_EDGE_SECRET: ${MPDASH_EDGE_SECRET:?MPDASH_EDGE_SECRET missing in stack.env}
+      MPDASH_SUPABASE_URL: http://api-gw:8000
+      MPDASH_SUPABASE_ANON_KEY_FILE: /run/secrets/web-anon.key
+      # Login by Telegram (Mini App initData, the bot's one-time links; docs/web/README.md):
+      # the bot token checks the signatures, the service-role key asks GoTrue's admin API for
+      # a session of the linked user. Both only here and only on the server side.
+      MPDASH_TELEGRAM_BOT_TOKEN_FILE: /run/secrets/web-telegram-bot.token
+      MPDASH_SUPABASE_SERVICE_KEY_FILE: /run/secrets/web-service-role.key
+      MPDASH_TG_INITDATA_MAX_AGE_SEC: ${MPDASH_TG_INITDATA_MAX_AGE_SEC:-3600}
+    secrets:
+      - db-mpdash_app.password
+      - web-anon.key
+      - web-service-role.key
+      - web-telegram-bot.token
+
+  # Telegram bot (apps/bot, texts in brand.json): long polling, no port, no database, only the
+  # route to api.telegram.org. Healthy = a successful getUpdates within the last 3 minutes.
+  bot:
+    image: mpdash-app:${MPDASH_APP_TAG}
+    pull_policy: never
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.05
+    pids_limit: 64
+    user: "10005:10005"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=1m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - egress
+    working_dir: /app
+    command: ["node", "apps/bot/src/main.ts"]
+    healthcheck:
+      test: ["CMD-SHELL", "find /tmp/bot-heartbeat -mmin -3 | grep -q ."]
+      start_period: 60s
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    environment:
+      NODE_ENV: production
+      HOME: /tmp
+      MPDASH_WEB_URL: https://${MPDASH_WEB_DOMAIN:?}
+      # Comma-separated Telegram ids. Empty: nobody has access / nobody gets requests.
+      MPDASH_BOT_ALLOWED_TG_IDS: ${MPDASH_BOT_ALLOWED_TG_IDS:-}
+      MPDASH_BOT_ADMIN_TG_IDS: ${MPDASH_BOT_ADMIN_TG_IDS:-}
+    secrets:
+      - telegram-bot.token
+
+# Secret files: created by up.sh (never printed), each 0600 and owned by its reader's uid.
+secrets:
+  db-supabase_admin.password:
+    file: ${MPDASH_SECRETS_DIR}/db-supabase_admin.password
+  db-mpdash_sync.password:
+    file: ${MPDASH_SECRETS_DIR}/db-mpdash_sync.password
+  db-mpdash_read.password:
+    file: ${MPDASH_SECRETS_DIR}/db-mpdash_read.password
+  db-mpdash_app.password:
+    file: ${MPDASH_SECRETS_DIR}/db-mpdash_app.password
+  db-mpdash_mcp.password:
+    file: ${MPDASH_SECRETS_DIR}/db-mpdash_mcp.password
+  mcp-log.key:
+    file: ${MPDASH_SECRETS_DIR}/mcp-log.key
+  web-anon.key:
+    file: ${MPDASH_SECRETS_DIR}/web-anon.key
+  web-service-role.key:
+    file: ${MPDASH_SECRETS_DIR}/web-service-role.key
+  web-telegram-bot.token:
+    file: ${MPDASH_SECRETS_DIR}/web-telegram-bot.token
+  wildberries-api.key:
+    file: ${MPDASH_SECRETS_DIR}/wildberries-api.key
+  ozon-seller-api.env:
+    file: ${MPDASH_SECRETS_DIR}/ozon-seller-api.env
+  ozon-performance-api.env:
+    file: ${MPDASH_SECRETS_DIR}/ozon-performance-api.env
+  telegram-bot.token:
+    file: ${MPDASH_SECRETS_DIR}/telegram-bot.token
+
+# Fixed bridge names br-mpd-*: mpdash-fw.sh (up.sh, mpdash-fw.service) drops every connection a
+# container on a br-mpd* bridge opens to the host or, via DNAT, to a port another container
+# publishes on the host (the other services on the host's addresses stay out of reach).
+networks:
+  # Everything; no route out of the containers.
+  internal:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-mpd-int
+  # Only for port publishing to 127.0.0.1 (Docker publishes no port of a container that is
+  # only on an internal network, so this one cannot be internal). No masquerade: packets from
+  # these containers to the outside leave with a private source address and get no answer.
+  edge:
+    driver_opts:
+      com.docker.network.bridge.name: br-mpd-edge
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  # Worker (WB / Ozon APIs) and bot (Telegram Bot API); needs the internet, so not internal.
+  egress:
+    driver_opts:
+      com.docker.network.bridge.name: br-mpd-egress

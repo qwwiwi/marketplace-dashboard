@@ -1,0 +1,30 @@
+{
+ "data": {
+  "snapshotTime": "2026-11-27T11:59:00+03:00",
+  "currency": "RUB",
+  "orders": [
+   {
+    "nmId": 1001,
+    "chrtId": 5001,
+    "srid": "o1",
+    "createdAt": "2026-11-16T10:00:00+03:00",
+    "updatedAt": "2026-11-27T11:00:00+03:00",
+    "status": "sale",
+    "warehouseName": "Коледино",
+    "warehouseRegion": "Московская",
+    "isMp": false
+   },
+   {
+    "nmId": 1002,
+    "chrtId": 5002,
+    "srid": "o5",
+    "createdAt": "2026-11-27T11:30:00+03:00",
+    "updatedAt": "2026-11-27T11:30:00+03:00",
+    "status": "new",
+    "warehouseName": "Электросталь",
+    "warehouseRegion": "Московская",
+    "isMp": false
+   }
+  ]
+ }
+}

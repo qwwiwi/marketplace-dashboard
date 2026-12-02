@@ -1,0 +1,17 @@
+# Secret scan (scripts/check.sh). Default rules plus the invented values of tests and examples,
+# each one written out: a new finding is never hidden by a path or a wildcard.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Invented values: tests, the sample key of RFC 6455, the sample token of jwt.io"
+regexTarget = "match"
+regexes = [
+  '''A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8''',
+  '''test-journal-key-0123456789abcdef0123''',
+  '''test-anon-key-0123456789abcdef''',
+  '''abc123secret''',
+  '''MPDASH_EDGE_SECRET=0123456789abcdef0123456789abcdef''',
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
+  '''SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',
+]

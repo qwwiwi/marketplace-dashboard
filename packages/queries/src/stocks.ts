@@ -1,0 +1,176 @@
+// GET /stocks, MCP get_stocks: last stock snapshot per product and warehouse, demand over the
+// last 14 full days (mart.product_day), days of cover and flags (docs/architecture.md 4.3).
+import { z } from 'zod';
+
+import { type Ctx, type Envelope, envelope, Page, wrap } from './common.ts';
+import type { Db } from './db.ts';
+import { MarketplaceFilter, pageFields } from './period.ts';
+import { addDays, boolParam, intParam, Marketplace, mskDate, num, num0 } from './util.ts';
+
+export const DEMAND_DAYS = 14;
+
+export const StocksInput = z.object({
+  marketplace: MarketplaceFilter.default('all'),
+  ...pageFields,
+  low_only: boolParam().default(false).meta({ description: 'Only products that run out within days_threshold or are out of stock with demand' }),
+  days_threshold: intParam(1, 365).default(14).meta({ description: 'Days of cover below which stock is low' }),
+});
+export type StocksInput = z.infer<typeof StocksInput>;
+
+const Warehouse = z
+  .object({
+    warehouse: z.string(),
+    available: z.number().int(),
+    in_way_to_client: z.number().int().nullable(),
+    in_way_from_client: z.number().int().nullable(),
+  })
+  .meta({ id: 'StockWarehouse' });
+
+const StockItem = z
+  .object({
+    product_id: z.number().int(),
+    marketplace: Marketplace,
+    title: z.string().nullable(),
+    offer_id: z.string().nullable(),
+    snapshot_date: z.string(),
+    snapshot_at: z.string(),
+    available: z.number().int(),
+    in_way_to_client: z.number().int(),
+    in_way_from_client: z.number().int(),
+    avg_daily_orders_14d: z.number(),
+    days_of_stock: z.number().nullable().meta({ description: 'available / avg_daily_orders_14d; null without demand' }),
+    low: z.boolean().meta({ description: 'days_of_stock < days_threshold' }),
+    out_of_stock_with_demand: z.boolean().meta({ description: 'available = 0 while there were orders in 14 days' }),
+    warehouses: z.array(Warehouse),
+  })
+  .meta({ id: 'StockItem' });
+
+export const StocksData = z
+  .object({
+    demand_window: z.object({ from: z.string(), to: z.string() }),
+    items: z.array(StockItem),
+    page: Page,
+    totals: z.array(
+      z.object({
+        marketplace: Marketplace,
+        products: z.number().int(),
+        available: z.number().int(),
+        low: z.number().int(),
+        out_of_stock_with_demand: z.number().int(),
+      }),
+    ),
+  })
+  .meta({ id: 'StocksData' });
+export type StocksData = z.infer<typeof StocksData>;
+export const StocksResponse = envelope(StocksData).meta({ id: 'StocksResponse' });
+
+interface Row {
+  product_id: string;
+  marketplace: 'wb' | 'ozon';
+  title: string | null;
+  offer_id: string | null;
+  snapshot_date: string;
+  snapshot_at: Date;
+  available: string;
+  to_client: string;
+  from_client: string;
+  per_day: string;
+  days_of_stock: string | null;
+  low: boolean;
+  oos: boolean;
+  warehouses: { warehouse: string; available: number; in_way_to_client: number | null; in_way_from_client: number | null }[];
+  total_rows: string;
+}
+
+const BASE = `
+  with last as (
+    -- Last snapshot date per product: one probe of stock_snapshot_product_idx per product, not a
+    -- scan and grouping of the whole snapshot history.
+    select p.id as product_id, (select max(s.snapshot_date) from core.stock_snapshot s where s.product_id = p.id) as d
+    from core.product p),
+  st as (
+    select s.product_id, s.snapshot_date, max(s.snapshot_at) as snapshot_at,
+           sum(s.available)::bigint as available,
+           coalesce(sum(s.in_way_to_client), 0)::bigint as to_client,
+           coalesce(sum(s.in_way_from_client), 0)::bigint as from_client,
+           jsonb_agg(jsonb_build_object('warehouse', s.warehouse, 'available', s.available,
+             'in_way_to_client', s.in_way_to_client, 'in_way_from_client', s.in_way_from_client)
+             order by s.available desc, s.warehouse) as warehouses
+    from core.stock_snapshot s join last on last.product_id = s.product_id and last.d = s.snapshot_date
+    group by s.product_id, s.snapshot_date),
+  dm as (
+    select m.product_id, sum(m.orders_qty)::numeric / ${DEMAND_DAYS} as per_day
+    from mart.product_day m where m.day between $1::date and $2::date group by m.product_id),
+  x as (
+    select st.product_id, p.marketplace::text as marketplace, p.title, p.offer_id, st.snapshot_date::text as snapshot_date,
+           st.snapshot_at, st.available, st.to_client, st.from_client, round(coalesce(dm.per_day, 0), 2) as per_day,
+           round(st.available / nullif(dm.per_day, 0), 1) as days_of_stock,
+           coalesce(st.available / nullif(dm.per_day, 0) < $3, false) as low,
+           (st.available = 0 and coalesce(dm.per_day, 0) > 0) as oos,
+           st.warehouses
+    from st join core.product p on p.id = st.product_id
+    left join dm on dm.product_id = st.product_id
+    where ($4 = 'all' or p.marketplace::text = $4))`;
+
+export async function getStocks(db: Db, input: StocksInput, ctx: Ctx): Promise<Envelope<StocksData>> {
+  const yesterday = addDays(mskDate(ctx.now), -1);
+  const from = addDays(yesterday, -(DEMAND_DAYS - 1));
+  const params = [from, yesterday, input.days_threshold, input.marketplace];
+  // The page and the per-marketplace totals are independent reads of the same CTE.
+  const pageQuery = db.unsafe<Row[]>(
+    `${BASE}
+     select x.*, count(*) over () as total_rows from x
+     where not $5::boolean or x.low or x.oos
+     order by x.days_of_stock asc nulls last, x.available desc, x.product_id
+     limit $6 offset $7`,
+    [...params, input.low_only, input.limit, input.offset],
+  );
+  const totalsQuery = db.unsafe<{ marketplace: 'wb' | 'ozon'; products: string; available: string; low: string; oos: string }[]>(
+    `${BASE}
+     select x.marketplace, count(*) as products, coalesce(sum(x.available), 0) as available,
+            count(*) filter (where x.low) as low, count(*) filter (where x.oos) as oos
+     from x group by x.marketplace order by x.marketplace`,
+    params,
+  );
+  const [rows, totals] = await Promise.all([pageQuery, totalsQuery]);
+  let total = rows[0] ? num0(rows[0].total_rows) : 0;
+  if (!rows[0] && input.offset > 0) {
+    const t = await db.unsafe<{ n: string }[]>(`${BASE} select count(*) as n from x where not $5::boolean or x.low or x.oos`, [
+      ...params,
+      input.low_only,
+    ]);
+    total = num0(t[0]?.n);
+  }
+  return wrap(
+    db,
+    null,
+    {
+      demand_window: { from, to: yesterday },
+      items: rows.map((r) => ({
+        product_id: Number(r.product_id),
+        marketplace: r.marketplace,
+        title: r.title,
+        offer_id: r.offer_id,
+        snapshot_date: r.snapshot_date,
+        snapshot_at: r.snapshot_at.toISOString(),
+        available: num0(r.available),
+        in_way_to_client: num0(r.to_client),
+        in_way_from_client: num0(r.from_client),
+        avg_daily_orders_14d: num0(r.per_day),
+        days_of_stock: num(r.days_of_stock),
+        low: r.low,
+        out_of_stock_with_demand: r.oos,
+        warehouses: r.warehouses,
+      })),
+      page: { limit: input.limit, offset: input.offset, total },
+      totals: totals.map((t) => ({
+        marketplace: t.marketplace,
+        products: num0(t.products),
+        available: num0(t.available),
+        low: num0(t.low),
+        out_of_stock_with_demand: num0(t.oos),
+      })),
+    },
+    ctx,
+  );
+}

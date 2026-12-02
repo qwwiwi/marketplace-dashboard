@@ -1,0 +1,23 @@
+{
+  "items": [
+    {
+      "sku": 9001,
+      "offer_id": "ART-1001",
+      "warehouse_name": "Хоругвино",
+      "available_stock_count": 10,
+      "return_from_customer_stock_count": 1
+    },
+    {
+      "sku": 9001,
+      "offer_id": "ART-1001",
+      "warehouse_name": "Хоругвино",
+      "available_stock_count": 2
+    },
+    {
+      "sku": 9002,
+      "offer_id": "ART-2002",
+      "cluster_name": "Москва, МО и Дальние регионы",
+      "available_stock_count": 4
+    }
+  ]
+}

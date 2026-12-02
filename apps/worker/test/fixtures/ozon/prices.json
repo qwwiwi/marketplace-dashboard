@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "product_id": 501,
+      "offer_id": "ART-1001",
+      "price": {
+        "price": "1200.0000",
+        "old_price": "1500.0000"
+      }
+    },
+    {
+      "product_id": 502,
+      "offer_id": "ART-2002",
+      "price": {
+        "price": 800,
+        "old_price": 0
+      }
+    }
+  ],
+  "cursor": "",
+  "total": 2
+}

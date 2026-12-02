@@ -1,0 +1,48 @@
+{
+  "111": {
+    "title": "Трафареты: футболка",
+    "report": {
+      "rows": [
+        {
+          "date": "25.11.2026",
+          "sku": "9001",
+          "title": "Футболка",
+          "views": "1 000",
+          "clicks": "50",
+          "moneySpent": "100,50",
+          "orders": "2",
+          "ordersMoney": "2 400,00"
+        },
+        {
+          "date": "25.11.2026",
+          "sku": "9001",
+          "title": "Футболка",
+          "views": "500",
+          "clicks": "10",
+          "moneySpent": "20,00",
+          "orders": "0",
+          "ordersMoney": "0"
+        }
+      ],
+      "totals": {
+        "moneySpent": "120,50"
+      }
+    }
+  },
+  "112": {
+    "title": "Поиск",
+    "report": {
+      "rows": [
+        {
+          "date": "26.11.2026",
+          "sku": "",
+          "views": "0",
+          "clicks": "0",
+          "moneySpent": "30,00",
+          "orders": "1",
+          "ordersMoney": "800"
+        }
+      ]
+    }
+  }
+}

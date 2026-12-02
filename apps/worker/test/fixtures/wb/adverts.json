@@ -1,0 +1,51 @@
+{
+ "adverts": [
+  {
+   "advertId": 77,
+   "status": 9,
+   "settings": {
+    "name": "Футболки поиск",
+    "paymentType": "cpm",
+    "placements": {
+     "search": true,
+     "recommendations": true
+    }
+   },
+   "nms": [
+    {
+     "nmId": 1001
+    }
+   ],
+   "timestamps": {
+    "created": "2026-11-01T10:00:00+03:00",
+    "updated": "2026-11-26T10:00:00+03:00",
+    "started": "2026-11-01T10:00:00+03:00",
+    "ended": null
+   },
+   "currency": "RUB"
+  },
+  {
+   "advertId": 78,
+   "status": 11,
+   "settings": {
+    "name": "Худи",
+    "paymentType": "cpc",
+    "placements": {
+     "search": true
+    }
+   },
+   "nms": [
+    {
+     "nmId": 1002
+    }
+   ],
+   "timestamps": {
+    "created": "2026-11-05T10:00:00+03:00",
+    "updated": "2026-11-20T10:00:00+03:00",
+    "started": null,
+    "ended": null
+   },
+   "currency": "RUB"
+  }
+ ]
+}

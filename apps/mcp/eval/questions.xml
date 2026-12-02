@@ -1,0 +1,50 @@
+<!--
+  Evaluation of the mpdash MCP server. Data: the test fixture of
+  apps/api/test/helpers.ts seed(), clock 2026-11-27 12:00 MSK ("yesterday" = 2026-11-26,
+  "last week" = 2026-11-20..2026-11-26). Each answer is checked by a scripted tool path in
+  apps/mcp/test/eval.test.ts, so the file cannot drift from the fixture.
+  Run against a model: point an evaluation harness at the MCP server
+  loaded with the same fixture (see docs/mcp/README.md, «Оценка»).
+-->
+<evaluation>
+  <qa_pair>
+    <question>На сколько рублей выросла сумма заказов за прошлую неделю (7 полных дней до вчера) по обоим маркетплейсам по сравнению с неделей до неё? Ответ – целое число рублей.</question>
+    <answer>2100</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>На каком маркетплейсе ДРР за прошлую неделю был выше? Ответ – wb или ozon.</question>
+    <answer>ozon</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Маржа WB за прошлую неделю не посчитана. У какого товара WB нет себестоимости? Ответ – артикул продавца.</question>
+    <answer>SPOON-1</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>У какого товара, который ещё есть на складах, но скоро закончится, меньше всего дней запаса? Ответ – число дней запаса этого товара.</question>
+    <answer>2.5</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Как называется рекламная кампания, которая сейчас на паузе?</question>
+    <answer>Кружки Ozon</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Сколько отзывов с оценкой 3 и ниже за прошлую неделю остались без ответа? Ответ – число.</question>
+    <answer>2</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Какая задача синхронизации сейчас завершается ошибкой? Ответ – имя задачи.</question>
+    <answer>wb.finance</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Сколько дней осталось до истечения ключа маркетплейса, который истекает раньше всех? Ответ – число дней.</question>
+    <answer>7</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Сколько рублей «к перечислению» по WB за период с 2026-11-15 по 2026-11-23? Ответ – целое число рублей.</question>
+    <answer>1450</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Сколько рублей за прошлую неделю кампания «Кружки поиск» потратила без разбивки по товарам? Ответ – целое число рублей.</question>
+    <answer>70</answer>
+  </qa_pair>
+</evaluation>

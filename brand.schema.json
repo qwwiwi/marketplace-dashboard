@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$",
+      "description": "Name in the header, on the login page and in the bot"
+    },
+    "shortName": {
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$",
+      "description": "Name under the icon on the phone screen, best up to 12 characters"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 120,
+      "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$",
+      "description": "One line under the name"
+    },
+    "logo": {
+      "type": "string",
+      "pattern": "^brand\\/[A-Za-z0-9_-]+\\.(svg|png|jpg)$",
+      "description": "Square source image; run `node scripts/brand.ts icons` after a change"
+    },
+    "colors": {
+      "type": "object",
+      "properties": {
+        "background": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Page background, light"
+        },
+        "accent": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Buttons and the active tab; the text on them is white, so take a dark colour"
+        },
+        "chart1": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "First line of the charts"
+        },
+        "chart2": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Second line of the charts"
+        }
+      },
+      "required": [
+        "background",
+        "accent",
+        "chart1",
+        "chart2"
+      ],
+      "additionalProperties": false
+    },
+    "bot": {
+      "type": "object",
+      "properties": {
+        "greeting": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "open": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "closed": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "hint": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "requested": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "pending": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "failed": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "tooFast": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "linkTitle": {
+          "type": "string",
+          "maxLength": 500,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "linkNote": {
+          "type": "string",
+          "maxLength": 500,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "linkTooMany": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+        },
+        "adminRequest": {
+          "type": "string",
+          "maxLength": 500,
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$",
+          "description": "First line of the message to the admins"
+        },
+        "buttonStart": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$"
+        },
+        "buttonAccess": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$"
+        },
+        "buttonOpen": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$"
+        },
+        "buttonRequest": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$"
+        },
+        "buttonLink": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$"
+        },
+        "menuButton": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$",
+          "description": "Button next to the message field"
+        }
+      },
+      "required": [
+        "greeting",
+        "open",
+        "closed",
+        "hint",
+        "requested",
+        "pending",
+        "failed",
+        "tooFast",
+        "linkTitle",
+        "linkNote",
+        "linkTooMany",
+        "adminRequest",
+        "buttonStart",
+        "buttonAccess",
+        "buttonOpen",
+        "buttonRequest",
+        "buttonLink",
+        "menuButton"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "name",
+    "shortName",
+    "description",
+    "logo",
+    "colors",
+    "bot"
+  ],
+  "additionalProperties": false
+}

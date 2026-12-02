@@ -1,0 +1,27 @@
+[
+ {
+  "date": "2026-11-20",
+  "logWarehouseCoef": 1,
+  "officeId": 507,
+  "warehouse": "Коледино",
+  "warehouseCoef": 1.7,
+  "giId": 1,
+  "chrtId": 5001,
+  "size": "M",
+  "barcode": "2000000000011",
+  "subject": "Футболки",
+  "brand": "DemoBrand",
+  "vendorCode": "ART-1001",
+  "nmId": 1001,
+  "volume": 1.2,
+  "calcType": "короба",
+  "warehousePrice": 3.5,
+  "barcodesCount": 15,
+  "palletPlaceCode": 0,
+  "palletCount": 0,
+  "originalDate": "2026-11-20",
+  "loyaltyDiscount": 0,
+  "tariffFixDate": "",
+  "tariffLowerDate": ""
+ }
+]

@@ -1,0 +1,31 @@
+[
+ {
+  "date": "2026-11-20T09:00:00",
+  "lastChangeDate": "2026-11-21T12:00:00",
+  "warehouseName": "Коледино",
+  "warehouseType": "Склад WB",
+  "countryName": "Россия",
+  "oblastOkrugName": "Центральный федеральный округ",
+  "regionName": "Московская",
+  "supplierArticle": "ART-1001",
+  "nmId": 1001,
+  "barcode": "2000000000011",
+  "category": "Одежда",
+  "subject": "Футболки",
+  "brand": "DemoBrand",
+  "techSize": "M",
+  "incomeID": 1,
+  "isSupply": false,
+  "isRealization": true,
+  "totalPrice": 1250,
+  "discountPercent": 20,
+  "spp": 5,
+  "finishedPrice": 1000,
+  "priceWithDisc": 1000,
+  "isCancel": true,
+  "cancelDate": "2026-11-21T12:00:00",
+  "sticker": "",
+  "gNumber": "g1",
+  "srid": "o4"
+ }
+]

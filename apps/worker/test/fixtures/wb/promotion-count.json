@@ -1,0 +1,27 @@
+{
+ "adverts": [
+  {
+   "type": 9,
+   "status": 9,
+   "count": 1,
+   "advert_list": [
+    {
+     "advertId": 77,
+     "changeTime": "2026-11-26T10:00:00.000000+03:00"
+    }
+   ]
+  },
+  {
+   "type": 9,
+   "status": 11,
+   "count": 1,
+   "advert_list": [
+    {
+     "advertId": 78,
+     "changeTime": "2026-11-20T10:00:00.000000+03:00"
+    }
+   ]
+  }
+ ],
+ "all": 2
+}

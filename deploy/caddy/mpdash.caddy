@@ -1,0 +1,138 @@
+# mpdash analytics vhosts (docs/architecture.md 7.4).
+# Installed by root as /etc/caddy/sites/mpdash.caddy from a root-owned copy checked
+# against the reviewed commit (docs/deploy-rootless.md, phase 3) and pulled in by ONE
+# line in the main Caddyfile: `import sites/mpdash.caddy` – only with the owner's OK.
+# This file never touches other vhosts. Always `caddy validate` before `systemctl reload caddy`.
+#
+# Upstreams:
+#   unix//srv/mpdash-gw/gw.sock – api-gw (Envoy -> GoTrue), deploy/compose.yml. No TCP port:
+#     any local process may connect to 127.0.0.1, and any user could bind a free port.
+#     /srv/mpdash-gw is root:root 0700 with ACL u:caddy:rx: only root writes it,
+#     so mpdash cannot swap gw.sock for a symlink or another socket. gw.sock is a
+#     hard link, checked and published by root (deploy/root/publish-gw-socket.sh), of the
+#     socket Envoy makes in /srv/mpdash-gw-private (ACL u:caddy:rw-). Before the first
+#     publication and after Envoy is recreated (until republished) the upstream is gone: 502.
+# web (Next.js, M4) and api (REST + MCP, M3) do not exist yet. Their loopback ports are
+# free, and any local user could bind a free port, so until those services run with a
+# verified listener nothing is proxied there: both hosts answer 503.
+
+# Logs of mpdash's hosts. A one-time login link carries its token in the query
+# string, and GoTrue answers /verify with a Location that carries tokens. The access log
+# keeps the path without the query, drops Referer, apikey, Authorization, Cookie and the
+# Location / Set-Cookie of the answer. A handler error (e.g. 502 when the gateway socket is
+# gone) is answered by handle_errors, so the runtime log records it at DEBUG level only
+# (not written at the default INFO level) instead of an ERROR line with the full URI.
+(mpdash_logs) {
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "\?.*$" ""
+				request>headers>Referer delete
+				request>headers>Apikey delete
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
+			}
+		}
+	}
+	handle_errors {
+		respond "{err.status_code} {err.status_text}" {err.status_code}
+	}
+}
+
+mpdash.example.com {
+	import mpdash_logs
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# `route` keeps the order below exactly as written (first match wins).
+	route {
+		# Supabase internals are never public: PostgREST, meta, removed services.
+		@blocked path /rest/v1 /rest/v1/* /pg/* /storage/* /realtime/* /functions/* /graphql/*
+		respond @blocked 404
+
+		# Web login is only a one-time link from the Telegram bot.
+		# Close every public way to create a user or a session by password / email:
+		# signup, OTP, magic link, recovery, invite, resend, admin API, MFA factors.
+		@auth_closed path /auth/v1/signup* /auth/v1/otp* /auth/v1/magiclink* /auth/v1/recover* /auth/v1/invite* /auth/v1/resend* /auth/v1/admin/* /auth/v1/factors*
+		respond @auth_closed 404
+
+		# OAuth 2.1 server for MCP is off until M3 (OAUTH_SERVER_ENABLED=false in
+		# deploy/.env.example); its endpoints and metadata are closed here as well.
+		@auth_oauth path /auth/v1/oauth /auth/v1/oauth/* /auth/v1/.well-known/oauth-authorization-server* /auth/v1/.well-known/openid-configuration* /.well-known/oauth-authorization-server*
+		respond @auth_oauth 404
+
+		# Password grant in the query string (any of repeated grant_type values).
+		@auth_password {
+			path /auth/v1/token /auth/v1/token/
+			query grant_type=password
+		}
+		respond @auth_password 404
+		# GoTrue reads grant_type with FormValue, where a form body overrides the query.
+		# The token endpoint therefore takes only a JSON body (never parsed as a form)
+		# and only the grants the web needs: refresh_token and pkce. ENABLE_EMAIL_SIGNUP=false
+		# disables the password grant inside GoTrue too (second layer, healthcheck.sh).
+		@auth_token_form {
+			path /auth/v1/token /auth/v1/token/
+			header_regexp Content-Type (?i)(form|multipart)
+		}
+		respond @auth_token_form 404
+		@auth_token_other {
+			path /auth/v1/token /auth/v1/token/
+			not {
+				query grant_type=refresh_token grant_type=pkce
+				header Content-Type application/json*
+			}
+		}
+		respond @auth_token_other 404
+		# The user endpoint is read-only from outside: no password or e-mail change.
+		@auth_user_write {
+			path /auth/v1/user /auth/v1/user/ /auth/v1/user/*
+			not method GET HEAD
+		}
+		respond @auth_user_write 404
+
+		# Auth: health, verify (one-time link), refresh / PKCE tokens, JWKS, user read.
+		# Only /auth/v1/* (Envoy routes it to GoTrue): anything else on api-gw falls to
+		# its `/` route (Studio), which must stay private.
+		# Forwarding headers: api-gw trusts exactly this one hop, so it gets one
+		# client IP (GoTrue rate limits by X-Forwarded-For, GOTRUE_RATE_LIMIT_HEADER), the
+		# canonical proto/host/port, and none of the client's own forwarding headers.
+		@auth path /auth/v1/*
+		reverse_proxy @auth unix//srv/mpdash-gw/gw.sock {
+			header_up X-Forwarded-For {client_ip}
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host mpdash.example.com
+			header_up X-Forwarded-Port 443
+			header_up -Sb-Forwarded-For
+			header_up -X-Real-Ip
+			header_up -Forwarded
+		}
+
+		# api (/api/*, M3) and web (everything else, M4) are not running yet.
+		respond 503
+	}
+}
+
+mpdash-mcp.example.com {
+	import mpdash_logs
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	route {
+		# Same internals closed as on the web host; auth is served only there.
+		@blocked path /rest/v1 /rest/v1/* /pg/* /storage/* /realtime/* /functions/* /graphql/* /auth/v1 /auth/v1/*
+		respond @blocked 404
+		# MCP (api, M3) is not running yet.
+		respond 503
+	}
+}

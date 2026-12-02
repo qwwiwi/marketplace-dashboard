@@ -1,0 +1,26 @@
+# mpdash M1: loads the nftables table inet mpdash_m1 (deploy/nft/mpdash-egress.nft.in)
+# before the user manager of mpdash starts, removes exactly that table on stop.
+# Installed by deploy/root/phase1-system.sh egress, only when preflight.sh found a neighbour
+# listener reachable from UID 1002.
+# nftables.service flushes the whole ruleset on start and reload (Ubuntu's nftables.conf
+# starts with `flush ruleset`): PartOf restarts this unit with it, ReloadPropagatedFrom
+# reloads it after an nftables reload, and the file itself is idempotent (table created,
+# deleted and defined again). A manual `nft -f /etc/nftables.conf` is not seen by systemd –
+# preflight.sh shows the listeners reachable again (docs/deploy-rootless.md).
+[Unit]
+Description=mpdash M1: no access from UID 1002 to private neighbour listeners
+Before=user@1002.service
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/mpdash-m1/mpdash-egress.nft
+ExecReload=/usr/sbin/nft -f /etc/mpdash-m1/mpdash-egress.nft
+ExecStop=-/usr/sbin/nft delete table inet mpdash_m1
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=user@1002.service
