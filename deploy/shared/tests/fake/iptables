@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+import os, re, sys
+fam = os.path.basename(sys.argv[0]); fx = os.environ["FX"]
+args = sys.argv[1:]
+if args[:1] == ["-w"]: args = args[2:] if args[1:2] and args[1].isdigit() else args[1:]
+if os.path.exists(f"{fx}/ipt-down"): sys.stderr.write("iptables: cannot open tables\n"); sys.exit(3)
+# $FX/ipt-lock: a regex; the first call it matches does not get the xtables lock in time.
+if os.path.exists(f"{fx}/ipt-lock") and re.search(open(f"{fx}/ipt-lock").read().strip(), " ".join([fam] + args)):
+    os.remove(f"{fx}/ipt-lock")
+    sys.stderr.write("Another app is currently holding the xtables lock; still 0s 0us time ahead to have a chance to grab the lock...\n"); sys.exit(4)
+table = "filter"
+if args[:1] == ["-t"]: table = args[1]; args = args[2:]
+builtin = {"filter": ["INPUT", "FORWARD", "OUTPUT"], "mangle": ["PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"]}[table]
+d = f"{fx}/ipt/{fam}/{table}"; os.makedirs(d, exist_ok=True)
+for b in builtin:
+    open(f"{d}/{b}", "a").close()
+def chains():
+    return builtin + sorted(c for c in os.listdir(d) if c not in builtin)
+def rules(c): return [l for l in open(f"{d}/{c}").read().splitlines() if l]
+def save(c, rs): open(f"{d}/{c}", "w").write("".join(r + "\n" for r in rs))
+cmd, chain, rest = args[0], (args[1] if len(args) > 1 else None), args[2:]
+if cmd in ("-N", "-X", "-F", "-A", "-I", "-D"):
+    open(f"{fx}/calls", "a").write(" ".join([fam, "-t", table] + args) + "\n")
+    if os.path.exists(f"{fx}/ipt-fail"): sys.exit(1)
+if cmd == "-C" and "addrtype" in rest and os.path.exists(f"{fx}/ipt-noaddrtype"): sys.exit(2)
+exists = chain is not None and os.path.exists(f"{d}/{chain}")
+if cmd == "-S":
+    if chain and not exists: sys.exit(1)
+    for c in ([chain] if chain else chains()):
+        print(f"-P {c} ACCEPT" if c in builtin else f"-N {c}")
+    for c in ([chain] if chain else chains()):
+        for r in rules(c): print(r)
+    sys.exit(0)
+if cmd == "-N":
+    if exists: sys.exit(1)
+    save(chain, []); sys.exit(0)
+if not exists: sys.exit(1)
+if cmd == "-X":
+    if rules(chain) or any(r.endswith(f"-j {chain}") for c in chains() for r in rules(c)): sys.exit(1)
+    os.remove(f"{d}/{chain}"); sys.exit(0)
+if cmd == "-F": save(chain, []); sys.exit(0)
+if cmd == "-I" and rest and rest[0].isdigit():
+    pos = int(rest[0]) - 1; rest = rest[1:]
+else: pos = 0
+line = " ".join(["-A", chain] + rest)
+rs = rules(chain)
+if cmd == "-A": save(chain, rs + [line])
+elif cmd == "-I": save(chain, rs[:pos] + [line] + rs[pos:])
+elif cmd == "-C": sys.exit(0 if line in rs else 1)
+elif cmd == "-D":
+    if line not in rs: sys.exit(1)
+    rs.remove(line); save(chain, rs)

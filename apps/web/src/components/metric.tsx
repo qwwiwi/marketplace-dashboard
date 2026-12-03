@@ -2,6 +2,8 @@ import type { Envelope } from '@mpdash/queries';
 
 import { day, DASH, mskTime, signedPct } from '@/lib/format.ts';
 
+import { Hint } from './hint.tsx';
+
 export interface ChangeValue {
   abs: number | null;
   pct: number | null;
@@ -22,6 +24,7 @@ export function Tile({
   value,
   change,
   previous,
+  previousNote,
   higherIsBetter = true,
   note,
 }: {
@@ -29,6 +32,8 @@ export function Tile({
   value: string;
   change?: ChangeValue | null;
   previous?: string | null;
+  /** What is missing in the previous value: it is judged on its own data, not on this period's. */
+  previousNote?: string;
   higherIsBetter?: boolean;
   note?: string;
 }) {
@@ -40,6 +45,7 @@ export function Tile({
         <span className="tile-delta">
           <Delta change={change} higherIsBetter={higherIsBetter} />
           {previous !== undefined && previous !== null ? <span className="nowrap">было {previous}</span> : null}
+          {previousNote ? <span>прошлый период: {previousNote}</span> : null}
         </span>
       ) : null}
       {note ? <span className="tile-delta">{note}</span> : null}
@@ -47,22 +53,26 @@ export function Tile({
   );
 }
 
-/** "20.11.2026 – 26.11.2026 · сравнение с 13.11.2026 – 19.11.2026"; today with "данные на ЧЧ:ММ". */
-export function PeriodCaption({ env }: { env: Pick<Envelope<unknown>, 'period' | 'compare_period' | 'data_fresh_at'> }) {
+type PeriodEnv = Pick<Envelope<unknown>, 'period' | 'compare_period' | 'data_fresh_at'>;
+
+/** "20.11.2026 – 26.11.2026, сравнение с …"; today with "данные на ЧЧ:ММ МСК". */
+export function periodText(env: PeriodEnv): string {
   const p = env.period;
-  if (!p) return null;
+  if (!p) return '';
   const range = p.from === p.to ? day(p.from) : `${day(p.from)} – ${day(p.to)}`;
   const cmp = env.compare_period;
-  return (
-    <span className="sub">
-      {p.partial ? `Сегодня, ${day(p.from)} – неполный день, данные на ${mskTime(env.data_fresh_at ?? p.as_of)} МСК` : range}
-      {cmp
-        ? cmp.until
-          ? ` · сравнение со вчера до ${mskTime(cmp.until)} МСК (только заказы)`
-          : ` · сравнение с ${cmp.from === cmp.to ? day(cmp.from) : `${day(cmp.from)} – ${day(cmp.to)}`}`
-        : ''}
-    </span>
-  );
+  const current = p.partial
+    ? `Сегодня, ${day(p.from)} – неполный день, данные на ${mskTime(env.data_fresh_at ?? p.as_of)} МСК.`
+    : `Период (дни по МСК): ${range}.`;
+  if (!cmp) return current;
+  return cmp.until
+    ? `${current} Сравнение со вчера до ${mskTime(cmp.until)} МСК (только заказы).`
+    : `${current} Сравнение с ${cmp.from === cmp.to ? day(cmp.from) : `${day(cmp.from)} – ${day(cmp.to)}`}.`;
+}
+
+/** «?» next to a page title: the period and what the screen's numbers mean. */
+export function PeriodHint({ env, about }: { env: PeriodEnv; about?: string }) {
+  return <Hint text={[periodText(env), about].filter(Boolean).join(' ')} />;
 }
 
 export function ErrorNotice({ text }: { text?: string }) {

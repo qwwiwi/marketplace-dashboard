@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Stand-in for the docker CLI with state in $FX/docker.json: containers, networks and images of
+several compose projects. Like the daemon it refuses a busy host port, bridge or container name.
+Every call goes to $FX/calls."""
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+FX = os.environ["FX"]
+STATE = f"{FX}/docker.json"
+args = sys.argv[1:]
+# One call at a time, like the daemon: two installs may run at once in a test.
+lock = open(f"{FX}/docker.lock", "w")
+os.set_inheritable(lock.fileno(), True)
+fcntl.flock(lock, fcntl.LOCK_EX)
+with open(f"{FX}/calls", "a") as fh:
+    fh.write("docker " + " ".join(args) + "\n")
+try:
+    with open(STATE) as fh:
+        st = json.load(fh)
+except FileNotFoundError:
+    st = {"n": 0, "containers": [], "networks": [], "images": {}}
+
+
+def save() -> None:
+    with open(STATE, "w") as out:
+        json.dump(st, out, indent=1)
+
+
+def die(msg: str, code: int = 1) -> None:
+    sys.stderr.write(msg + "\n")
+    sys.exit(code)
+
+
+def new_id(prefix: str) -> str:
+    st["n"] += 1
+    return f"{prefix}{st['n']}"
+
+
+def image_id(ref: str):
+    if ref in st["images"]:
+        return st["images"][ref]
+    return ref if ref in st["images"].values() else None
+
+
+def project_filter() -> tuple:
+    project = service = None
+    for i, a in enumerate(args):
+        if a == "--filter":
+            m = re.match(r"label=com\.docker\.compose\.(project|service)=(.*)", args[i + 1])
+            if m and m.group(1) == "project":
+                project = m.group(2)
+            elif m:
+                service = m.group(2)
+    return project, service
+
+
+def fmt_ports(c: dict) -> str:
+    return ", ".join(f"127.0.0.1:{h}->{p}/tcp" for h, p in c["ports"]) if c["running"] else ""
+
+
+def compose_up(project: str, opts: dict, rest: list, want: list, mine: list) -> None:
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("rc", os.environ["RENDER_COMPOSE"])
+    rc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rc)
+    text = rc.render(opts["-f"], opts["--env-file"])
+    with open(f"{FX}/rendered-{project}.yml", "w") as out:
+        out.write(text)
+    svc, ports, mem, image, in_services = None, {}, {}, {}, False
+    profiles, replicas, block = {}, {}, {}
+    for line in text.splitlines():
+        if re.match(r"\S", line):
+            in_services = line == "services:"
+        m = re.match(r"  ([a-z-]+):$", line)
+        if in_services and m:
+            svc = m.group(1)
+            block[svc] = ""
+        if in_services and svc:
+            block[svc] += line + "\n"
+        m = re.match(r'      - "127\.0\.0\.1:(\d+):(\d+)"$', line)
+        if in_services and m:
+            ports.setdefault(svc, []).append([int(m.group(1)), int(m.group(2))])
+        m = re.match(r"    mem_limit: (\d+)m$", line)
+        if in_services and m:
+            mem[svc] = int(m.group(1))
+        m = re.match(r"    image: (\S+)", line)
+        if in_services and m:
+            image[svc] = m.group(1)
+        m = re.match(r"    profiles: \[(\S+)\]", line)
+        if in_services and m:
+            profiles[svc] = m.group(1)
+        m = re.match(r"      replicas: (\d+)$", line)
+        if in_services and m:
+            replicas[svc] = int(m.group(1))
+    # Like compose: no names = every service without a profile (or with the given one), and a
+    # service with 0 replicas gets no container, named or not.
+    want = want or [s for s in image if profiles.get(s) in (None, opts.get("--profile"))]
+    none = [s for s in want if replicas.get(s) == 0]
+    want = [s for s in want if s not in none]
+    st["containers"] = [c for c in st["containers"] if not (c["project"] == project and c["service"] in none)]
+    if os.path.exists(f"{FX}/up-fail-{project}"):
+        with open(f"{FX}/up-fail-{project}") as fh:
+            only = fh.read().strip()
+        if not only or only in want:
+            die("compose up failed")
+    # A second file (compose.ingest.yml) has the worker only; its `!override` lists replace the first ones.
+    extra = {}
+    if "override" in opts:
+        over = rc.render(opts["override"], opts["--env-file"])
+        outbox = re.search(r"source: (\S+)\n +target: (\S+)\n( +read_only: true\n)?", over)
+        if not os.path.isdir(outbox.group(1)):
+            die(f"invalid mount config for type bind: bind source path does not exist: {outbox.group(1)}")
+        block["worker"] = re.sub(r"    secrets:\n(?:      .*\n)*", "", block["worker"]) + \
+            "    secrets:\n" + re.search(r"    secrets: !override\n((?:      - .*\n)+)", over).group(1)
+        extra = {
+            "outbox": f"{outbox.group(1)}:{outbox.group(2)}:{'ro' if outbox.group(3) else 'rw'}",
+            "networks": re.findall(r"- (\S+)", re.search(r"    networks: !override\n((?:      - .*\n)+)", over).group(1)),
+            "group": re.search(r"    group_add:\n      - \"(\d+)\"", over).group(1),
+            "source": " ".join(re.search(f"MPDASH_OZON_{k}: (\\S+)", over).group(1) for k in ("SOURCE", "ACCOUNT_KEY")),
+        }
+    # A secret is a bind mount of its file: no file, no container.
+    files = dict(re.findall(r"^  (\S+):\n    file: (\S+)$", text, re.M))
+    secrets = {s: re.findall(r"^      - (\S+)$", block[s].partition("    secrets:\n")[2], re.M) for s in want}
+    for f in (files[n] for s in want for n in secrets[s]):
+        if f.startswith((os.environ["FAKE_SRV"], "/dev/")) and not os.path.exists(f):
+            die(f"invalid mount config for type bind: bind source path does not exist: {f}")
+    common = re.search(r"^x-app-env:.*\n(?:  .*\n)*", text, re.M).group(0)
+    for name, br in zip(("internal", "edge", "egress"), re.findall(r"bridge\.name: (\S+)", text)):
+        full = f"{project}_{name}"
+        if any(n["name"] == full for n in st["networks"]):
+            continue
+        busy = [n for n in st["networks"] if n["bridge"] == br]
+        if busy:
+            die(f"network {full}: bridge {br} is used by {busy[0]['name']}")
+        st["networks"].append({"id": new_id("net"), "name": full, "project": project, "bridge": br})
+    for s in want:
+        old = [c for c in mine if c["service"] == s]
+        # Part of what the container runs with: like compose, a change of it recreates the container.
+        env = block[s] + (common if "<<: *app-env" in block[s] else "")
+        config = {"marketplaces": "".join(re.findall(r"MPDASH_MARKETPLACES: (.*)", env)), "secrets": [files[n] for n in secrets[s]]}
+        if s == "worker":
+            config.update(extra)
+        for c in st["containers"]:
+            if c not in old and c["running"] and {p[0] for p in c["ports"]} & {p[0] for p in ports.get(s, [])}:
+                die(f"{project}-{s}-1: port is already allocated by {c['name']}")
+        if old and old[0]["image"] == image[s] and old[0]["config"] == config and "--force-recreate" not in rest:
+            old[0]["running"] = True
+            continue
+        if image[s].startswith("mpdash-app:") and not image_id(image[s]):
+            die(f"no image {image[s]}")
+        st["containers"] = [c for c in st["containers"] if c not in old]
+        st["containers"].append({
+            "id": new_id("ctr"), "name": f"{project}-{s}-1", "project": project, "service": s,
+            "ports": ports.get(s, []), "mem": mem[s], "image": image[s], "image_id": image_id(image[s]), "running": True,
+            "config": config, "dir": os.path.dirname(os.path.abspath(opts["-f"])),
+        })
+        if s == "db":
+            data = re.search(r"source: (\S+)/db$", text, re.M).group(1)
+            if data.startswith(os.environ["FAKE_SRV"]) and not os.path.exists(f"{data}/db/PG_VERSION"):
+                with open(f"{data}/db/PG_VERSION", "w") as out:
+                    out.write("17\n")
+    save()
+
+
+def migrated(project: str) -> bool:
+    """The first migration of the project's database is through (compose run migrate)."""
+    return os.path.exists(f"{FX}/migrated-{project}")
+
+
+def compose_exec(project: str, svc: str, rest: list, mine: list) -> None:
+    line = " ".join(rest)
+    # Like the real `exec -T`: the stdin of the caller is read to its end, needed or not.
+    sql = sys.stdin.read()
+    if svc == "db" and "psql" in line:
+        with open(f"{FX}/psql-stdin", "w") as out:
+            out.write(sql)
+        # $FX/psql-hook: a program that looks at the host while the SQL runs.
+        if os.path.exists(f"{FX}/psql-hook"):
+            subprocess.run([f"{FX}/psql-hook"], check=True)
+    # $FX/psql-fail: a query with this text fails.
+    if "psql" in line and os.path.exists(f"{FX}/psql-fail"):
+        with open(f"{FX}/psql-fail") as fh:
+            if fh.read().strip() in line:
+                die("psql: error: connection to server failed", 2)
+    if not any(c["service"] == svc and c["running"] for c in mine):
+        die(f'service "{svc}" is not running')
+    me = next(c for c in mine if c["service"] == svc)
+    if "outbox" in me["config"] and " node -e " in line and "/outbox" in line:
+        print("denied(EACCES)" if os.path.exists(f"{FX}/outbox-denied") else "read")
+    elif " node -e " in line and "networks" in me["config"] and not os.path.exists(f"{FX}/worker-out") and "api-seller" in line:
+        for t in rest[rest.index("-e") + 2:]:
+            print(f"closed(ENETUNREACH) {t}")
+    elif " node -e " in line:
+        for t in rest[rest.index("-e") + 2:]:
+            # $FX/down: a word in the names of the hosts that do not answer.
+            down = open(f"{FX}/down").read().strip() if os.path.exists(f"{FX}/down") else "none of them"
+            print(f"open {t}" if ("wildberries" in t or "ozon" in t) and down not in t else f"closed(ETIMEDOUT) {t}")
+    elif "pg_dump" in line:
+        print("PGDMP-fake", end="")
+    elif "pg_restore" in line:
+        if "--list" in line:
+            print("1; 2615 2200 SCHEMA - public")
+    elif "to_regclass('ops.schema_migration')" in line:
+        print("t" if migrated(project) else "f")
+    elif "from ops.schema_migration" in line:
+        print("0021_a.sql aa")
+        if os.path.exists(f"{FX}/migrated-part"):
+            print("0022_b.sql bb")
+    elif "query_to_xml" in line and os.path.exists(f"{FX}/raw-only"):
+        # $FX/raw-only: a part of a restored dump, rows in raw and nothing else.
+        if "'raw'" in line:
+            print("raw.api_response 5")
+    elif "psql" in line and " -At" in line and migrated(project):
+        print("core.item 3")
+
+
+def compose(rest: list) -> None:
+    opts = {}
+    while rest and rest[0].startswith("-"):
+        if rest[0] == "-f" and "-f" in opts:
+            opts["override"] = rest[1]
+        else:
+            opts[rest[0]] = rest[1]
+        rest = rest[2:]
+    project, cmd, rest = opts["-p"], rest[0], rest[1:]
+    mine = [c for c in st["containers"] if c["project"] == project]
+    want, skip = [], False
+    for a in rest:
+        if skip:
+            skip = False
+        elif a in ("--wait-timeout", "--timeout", "--status", "--format"):
+            skip = True
+        elif not a.startswith("-"):
+            want.append(a)
+    if cmd == "up":
+        compose_up(project, opts, rest, want, mine)
+    elif cmd in ("stop", "start"):
+        if cmd == "start" and not want:
+            die("service api has missing dependency auth")
+        for c in mine:
+            if not want or c["service"] in want:
+                c["running"] = cmd == "start"
+        save()
+    elif cmd == "rm":
+        st["containers"] = [c for c in st["containers"] if not (c["project"] == project and c["service"] in want)]
+        save()
+    elif cmd == "down":
+        st["containers"] = [c for c in st["containers"] if c["project"] != project]
+        st["networks"] = [n for n in st["networks"] if n["project"] != project]
+        save()
+    elif cmd == "ps":
+        # Like the real one: an empty line if nothing matches.
+        if "--services" in rest and not any(c["running"] and (not want or c["service"] in want) for c in mine):
+            print()
+        for c in mine:
+            if c["running"] and (not want or c["service"] in want):
+                print(c["service"] if "--services" in rest else f"{c['service']} running healthy")
+    elif cmd == "run":
+        sys.stdin.read()
+        part, fail = os.path.exists(f"{FX}/migrate-part"), os.path.exists(f"{FX}/migrate-fail-{project}")
+        if part:
+            open(f"{FX}/migrated-part", "w").close()
+        if part or not fail:
+            open(f"{FX}/migrated-{project}", "w").close()
+        if fail:
+            die("migrate failed")
+    elif cmd == "exec":
+        compose_exec(project, rest[1], rest, mine)
+    elif cmd != "pull":
+        die(f"fake docker: compose {cmd}", 99)
+
+
+def inspect() -> None:
+    fmt = args[args.index("--format") + 1]
+    missing = [i for i in args[args.index("--format") + 2:] if not any(o["id"] == i for o in st["containers"] + st["networks"])]
+    for i in args[args.index("--format") + 2:]:
+        for o in st["containers"] + st["networks"]:
+            if o["id"] != i:
+                continue
+            if "project.working_dir" in fmt:
+                print(o.get("dir", ""))
+            elif "HostConfig.NanoCpus" in fmt:
+                print(f"/{o['name']} 200000000 {o['mem'] * 1048576} 128 false {o['project']}_internal")
+            elif "HostConfig.Memory" in fmt:
+                print(f"{o['mem'] * 1048576} /{o['name']} {o['project']}")
+            else:
+                print(f"/{o['name']}")
+    if missing:
+        die(f"error: no such object: {missing[0]}")
+
+
+def ps_fault() -> None:
+    """$FX/ps-fault, "N KIND": the N-th `docker ps` from now fails, lists nothing, or a container of
+    somebody else with the same project label appears right before it. Once."""
+    path = f"{FX}/ps-fault"
+    if not os.path.exists(path):
+        return
+    with open(path) as fh:
+        n, kind = fh.read().split()
+    if int(n) > 1:
+        with open(path, "w") as out:
+            out.write(f"{int(n) - 1} {kind}")
+        return
+    os.remove(path)
+    if kind == "fail":
+        die("Cannot connect to the Docker daemon")
+    if kind == "empty":
+        sys.exit(0)
+    st["containers"].append({"id": "stranger", "name": "stranger", "project": "mpdash-demo", "service": "theirs", "ports": [],
+                             "mem": 64, "image": "theirs", "image_id": "theirs", "running": True, "config": {}, "dir": "/elsewhere"})
+    save()
+
+
+def ps() -> None:
+    ps_fault()
+    project, service = project_filter()
+    flags = "".join(a for a in args[1:] if re.match(r"-[a-z]+$", a))
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    for c in st["containers"]:
+        if (project and c["project"] != project) or (service and c["service"] != service):
+            continue
+        if "a" not in flags and not c["running"]:
+            continue
+        if "q" in flags:
+            print(c["id"])
+        else:
+            row = fmt.replace("{{.Ports}}", fmt_ports(c)).replace("{{.Names}}", c["name"])
+            print(row.replace('{{.Label "com.docker.compose.project"}}', c["project"]))
+
+
+head = args[:2]
+if args[0] == "compose" and args[1] == "version":
+    print("2.40.3")
+elif args[0] == "compose":
+    compose(args[1:])
+elif args[0] == "info":
+    print(FX if "DockerRootDir" in args[2] else "29.1.3")
+elif head == ["image", "inspect"]:
+    if not image_id(args[-1]):
+        die("No such image")
+    print(image_id(args[-1]))
+elif head == ["image", "load"]:
+    tag = re.search(r"mpdash-app-(.+)\.tar$", args[-1]).group(1)
+    st["images"][f"mpdash-app:{tag}"] = new_id("sha256:img")
+    save()
+    print(f"Loaded image: mpdash-app:{tag}")
+elif head == ["image", "rm"]:
+    iid = image_id(args[2])
+    if not iid or any(c["image_id"] == iid for c in st["containers"]):
+        die("image is in use")
+    st["images"] = {k: v for k, v in st["images"].items() if v != iid}
+    save()
+elif args[0] == "run":
+    sys.stdout.flush()
+    os.execvp("tar", ["tar", "-C", f"{FX}/pgcustom", "-cf", "-", "."])
+elif args[0] == "ps":
+    ps()
+elif args[0] == "inspect":
+    inspect()
+elif args[0] == "stats":
+    # $FX/mem-usage: what every running container uses now.
+    usage = open(f"{FX}/mem-usage").read().strip() if os.path.exists(f"{FX}/mem-usage") else "0B"
+    for c in st["containers"]:
+        if c["running"] and c["id"] in args:
+            print(f"{usage} / {c['mem']}MiB")
+elif head == ["network", "ls"]:
+    only = project_filter()[0]
+    print("\n".join(n["id"] for n in st["networks"] if only is None or n["project"] == only))
+elif head == ["network", "inspect"]:
+    net = [n for n in st["networks"] if n["id"] == args[-1]]
+    if not net:
+        die("no such network")
+    tpl = args[args.index("--format") + 1]
+    if "Gateway" in tpl:
+        print("172.30.0.1 ")
+    else:
+        print(re.sub(r"\{\{index \.Options [^}]*\}\}", net[0]["bridge"], tpl).replace("{{.Name}}", net[0]["name"]))
+elif args[0] == "stop":
+    for c in st["containers"]:
+        if c["id"] in args:
+            c["running"] = False
+    save()
+elif args[0] == "rm" or head == ["network", "rm"]:
+    kind = "containers" if args[0] == "rm" else "networks"
+    st[kind] = [o for o in st[kind] if o["id"] not in args]
+    save()
+else:
+    die(f"fake docker: {args}", 99)

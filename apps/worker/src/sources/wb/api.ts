@@ -1,4 +1,4 @@
-import type { z } from 'zod';
+import { z } from 'zod';
 
 import { WorkerError } from '../../errors.ts';
 import { HttpClient, type Clock, type FetchFn, type HttpRequest, type HttpResponse } from '../http.ts';
@@ -9,6 +9,17 @@ export interface WbApi {
   http: HttpClient;
   /** Request + Zod validation. data is null for 204 (end of finance pagination). */
   call<S extends z.ZodType>(schema: S, req: HttpRequest): Promise<{ data: z.output<S> | null; res: HttpResponse }>;
+  /**
+   * Request of a JSON array answer, read as a stream: onBatch gets the Zod-checked rows and
+   * their raw elements, batchSize at a time, before the rest of the body is read. Returns the
+   * number of elements (0 for 204 or []).
+   */
+  callArray<S extends z.ZodType>(
+    item: S,
+    req: HttpRequest,
+    batchSize: number,
+    onBatch: (rows: z.output<S>[], raw: unknown[], res: HttpResponse) => Promise<void>,
+  ): Promise<number>;
 }
 
 export interface WbApiOptions {
@@ -41,6 +52,20 @@ export function createWbApi(o: WbApiOptions): WbApi {
       // Zod messages may quote values of the response: only paths, codes and types are kept.
       if (!parsed.success) throw new WorkerError('bad_response', res.status, schemaDetail(parsed.error, res.json));
       return { data: parsed.data, res };
+    },
+    async callArray(item, req, batchSize, onBatch) {
+      const schema = z.array(item);
+      let n = 0;
+      await http.request(req, {
+        batchSize,
+        async onBatch(raw, res) {
+          const parsed = schema.safeParse(raw);
+          if (!parsed.success) throw new WorkerError('bad_response', res.status, schemaDetail(parsed.error, raw));
+          n += raw.length;
+          await onBatch(parsed.data, raw, res);
+        },
+      });
+      return n;
     },
   };
 }

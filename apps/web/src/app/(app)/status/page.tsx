@@ -1,9 +1,11 @@
 import type { Metadata } from 'next';
 
+import { Hint } from '@/components/hint.tsx';
 import { ErrorNotice } from '@/components/metric.tsx';
 import { loadSyncStatus } from '@/lib/data.ts';
-import { day, int, mpName, mskDateTime } from '@/lib/format.ts';
+import { day, int, mskDateTimeMsk } from '@/lib/format.ts';
 import { requireAllowed } from '@/lib/session.ts';
+import { jobName, sourceName } from '@/lib/sync-labels.ts';
 
 export const metadata: Metadata = { title: 'Состояние' };
 
@@ -27,8 +29,10 @@ export default async function StatusPage() {
   return (
     <>
       <div className="page-head">
-        <h1>Состояние</h1>
-        <span className="sub">Синхронизация, ошибки, сроки ключей маркетплейсов</span>
+        <h1>
+          Состояние
+          <Hint text="Синхронизация, ошибки, сроки ключей маркетплейсов. Все даты и время – по Москве." />
+        </h1>
       </div>
 
       <section className="card">
@@ -38,7 +42,7 @@ export default async function StatusPage() {
             <thead>
               <tr>
                 <th className="tag">Источник</th>
-                <th>Последний успех, МСК</th>
+                <th>Последний успех</th>
                 <th>Задач с ошибкой</th>
                 <th className="tag">Свежесть</th>
               </tr>
@@ -46,17 +50,17 @@ export default async function StatusPage() {
             <tbody>
               {d.sources.length === 0 ? (
                 <tr>
-                  <td className="tag" colSpan={4}>
+                  <td className="tag head" colSpan={4}>
                     Синхронизаций ещё не было.
                   </td>
                 </tr>
               ) : null}
               {d.sources.map((s) => (
                 <tr key={s.source}>
-                  <td className="tag">{mpName(s.source)}</td>
-                  <td>{mskDateTime(s.last_success_at)}</td>
-                  <td>{int(s.failing_jobs)}</td>
-                  <td className="tag">{s.stale ? <span className="badge warn">старше 3 часов</span> : <span className="badge good">свежие</span>}</td>
+                  <td className="tag head">{sourceName(s.source)}</td>
+                  <td data-label="Последний успех">{mskDateTimeMsk(s.last_success_at)}</td>
+                  <td data-label="Задач с ошибкой">{int(s.failing_jobs)}</td>
+                  <td data-label="Свежесть" className="tag">{s.stale ? <span className="badge warn">старше 3 часов</span> : <span className="badge good">свежие</span>}</td>
                 </tr>
               ))}
             </tbody>
@@ -73,25 +77,25 @@ export default async function StatusPage() {
                 <th className="tag">Ключ</th>
                 <th>Действует до</th>
                 <th>Осталось дней</th>
-                <th>Проверен, МСК</th>
+                <th>Проверен</th>
                 <th className="tag">Отметка</th>
               </tr>
             </thead>
             <tbody>
               {d.keys.length === 0 ? (
                 <tr>
-                  <td className="tag" colSpan={5}>
+                  <td className="tag head" colSpan={5}>
                     Сроки ключей ещё не проверялись.
                   </td>
                 </tr>
               ) : null}
               {d.keys.map((k) => (
                 <tr key={k.source}>
-                  <td className="tag">{mpName(k.source)}</td>
-                  <td>{day(k.expires_at)}</td>
-                  <td>{int(k.days_left)}</td>
-                  <td>{mskDateTime(k.checked_at)}</td>
-                  <td className="tag">{k.warning ? <span className="badge bad">перевыпустить</span> : <span className="badge good">в порядке</span>}</td>
+                  <td className="tag head">{sourceName(k.source)}</td>
+                  <td data-label="Действует до">{day(k.expires_at)}</td>
+                  <td data-label="Осталось дней">{int(k.days_left)}</td>
+                  <td data-label="Проверен">{mskDateTimeMsk(k.checked_at)}</td>
+                  <td data-label="Отметка" className="tag">{k.warning ? <span className="badge bad">перевыпустить</span> : <span className="badge good">в порядке</span>}</td>
                 </tr>
               ))}
             </tbody>
@@ -108,8 +112,8 @@ export default async function StatusPage() {
                 <th className="tag">Источник</th>
                 <th className="tag">Задача</th>
                 <th className="tag">Статус</th>
-                <th>Начало, МСК</th>
-                <th>Конец, МСК</th>
+                <th>Начало</th>
+                <th>Конец</th>
                 <th>Последний успех</th>
                 <th className="text">Ошибка</th>
               </tr>
@@ -117,24 +121,31 @@ export default async function StatusPage() {
             <tbody>
               {d.jobs.length === 0 ? (
                 <tr>
-                  <td className="tag" colSpan={7}>
+                  <td className="tag head" colSpan={7}>
                     Запусков ещё не было.
                   </td>
                 </tr>
               ) : null}
               {d.jobs.map((j) => {
+                const replay = (j.source === 'ozon' || j.source === 'ozon_perf') && j.status === 'ok' && j.finished_at && Date.parse(j.finished_at) < Date.parse(j.started_at);
                 const st = STATUS_RU[j.status] ?? { text: j.status, cls: '' };
                 return (
                   <tr key={`${j.source}-${j.job}`}>
-                    <td className="tag">{mpName(j.source)}</td>
-                    <td className="tag">{j.job}</td>
-                    <td className="tag">
+                    <td className="tag head">{sourceName(j.source)}</td>
+                    <td data-label="Задача" className="tag">{jobName(j.job)}</td>
+                    <td data-label="Статус" className="tag">
                       <span className={`badge ${st.cls}`}>{st.text}</span>
                     </td>
-                    <td>{mskDateTime(j.started_at)}</td>
-                    <td>{mskDateTime(j.finished_at)}</td>
-                    <td>{mskDateTime(j.last_success_at)}</td>
-                    <td className="text">{j.error_message ?? (j.error_code ? j.error_code : '–')}</td>
+                    {replay ? (
+                      <td colSpan={3}>Данные на {mskDateTimeMsk(j.finished_at)}</td>
+                    ) : (
+                      <>
+                        <td data-label="Начало">{mskDateTimeMsk(j.started_at)}</td>
+                        <td data-label="Конец">{mskDateTimeMsk(j.finished_at)}</td>
+                        <td data-label="Последний успех">{mskDateTimeMsk(j.last_success_at)}</td>
+                      </>
+                    )}
+                    <td data-label="Ошибка" className="text">{j.error_message ?? (j.error_code ? j.error_code : '–')}</td>
                   </tr>
                 );
               })}

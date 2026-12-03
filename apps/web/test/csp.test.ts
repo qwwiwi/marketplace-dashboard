@@ -16,7 +16,7 @@ describe('CSP with the Telegram script', () => {
     expect(csp.split('; ').filter((d) => !d.startsWith('script-src '))).toEqual([
       "default-src 'self'",
       "style-src 'self' 'nonce-n0nce'",
-      "img-src 'self' data:",
+      "img-src 'self' data: https://*.wbbasket.ru https://*.ozone.ru",
       "font-src 'self'",
       "connect-src 'self'",
       "object-src 'none'",

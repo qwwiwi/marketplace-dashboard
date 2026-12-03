@@ -1,0 +1,14 @@
+{
+ "title": "Доступ для приложения"
+}
+[href="/brand/icon-112.png"]
+[alt=""]
+<brand name>
+Доступ к данным через MCP
+Войдите, чтобы продолжить
+Приложение запрашивает доступ к аналитике. Сначала войдите в кабинет.
+[action="javascript:throw new Error(&#x27;React form unexpectedly submitted.&#x27;)"]
+[value="/oauth/consent?authorization_id=demo"]
+Почта
+Пароль
+Войти

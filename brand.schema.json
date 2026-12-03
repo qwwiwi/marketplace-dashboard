@@ -21,7 +21,7 @@
       "type": "string",
       "maxLength": 120,
       "pattern": "^[^\\s\\p{C}]([^\\r\\n\\t]*[^\\s\\p{C}])?$",
-      "description": "One line under the name"
+      "description": "One line under the name; {marketplaces} becomes the marketplaces of the installation"
     },
     "logo": {
       "type": "string",
@@ -39,17 +39,17 @@
         "accent": {
           "type": "string",
           "pattern": "^#[0-9a-fA-F]{6}$",
-          "description": "Buttons and the active tab; the text on them is white, so take a dark colour"
+          "description": "Buttons of the light theme; the text on them is white, so take a dark colour"
         },
         "chart1": {
           "type": "string",
           "pattern": "^#[0-9a-fA-F]{6}$",
-          "description": "First line of the charts"
+          "description": "First line of the charts in the light theme"
         },
         "chart2": {
           "type": "string",
           "pattern": "^#[0-9a-fA-F]{6}$",
-          "description": "Second line of the charts"
+          "description": "Second line of the charts in the light theme"
         }
       },
       "required": [
@@ -66,62 +66,62 @@
         "greeting": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "open": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "closed": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "hint": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "requested": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "pending": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "failed": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "tooFast": {
           "type": "string",
           "maxLength": 200,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "linkTitle": {
           "type": "string",
           "maxLength": 500,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "linkNote": {
           "type": "string",
           "maxLength": 500,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "linkTooMany": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$"
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$"
         },
         "adminRequest": {
           "type": "string",
           "maxLength": 500,
-          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\})+$",
+          "pattern": "^(?=\\s*\\S)([^{}]|\\{name\\}|\\{marketplaces\\})+$",
           "description": "First line of the message to the admins"
         },
         "buttonStart": {

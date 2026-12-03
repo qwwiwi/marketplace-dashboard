@@ -1,7 +1,7 @@
 // Telegram Mini App: the pinned script URL; the app is initialised only inside Telegram.
 import { describe, expect, it } from 'vitest';
 
-import { initMiniApp, TELEGRAM_SCRIPT_SRC, telegramWebApp } from '../src/lib/telegram.ts';
+import { initMiniApp, miniAppTheme, TELEGRAM_SCRIPT_SRC, telegramWebApp } from '../src/lib/telegram.ts';
 
 describe('Telegram script', () => {
   it('the loaded URL is the allowed file with a pinned version', () => {
@@ -47,19 +47,38 @@ describe('Mini App', () => {
     const a = app('ios', 8);
     const found = telegramWebApp(a.window);
     if (!found) throw new Error('not detected');
-    initMiniApp(found, '#fafafa');
-    expect(a.calls).toEqual(['ready', 'expand', 'background:#fafafa', 'header:#ffffff', 'bottom:#fafafa']);
+    initMiniApp(found);
+    expect(a.calls).toEqual(['ready', 'expand', 'background:#f6f6f6', 'header:#fafafa', 'bottom:#f6f6f6']);
+  });
+
+  it('the light background of brand.json, read from the page, colours the background and the bottom bar', () => {
+    const a = app('ios', 8);
+    const found = telegramWebApp(a.window);
+    if (!found) throw new Error('not detected');
+    initMiniApp(found, false, '#eef4ff');
+    expect(a.calls).toEqual(['ready', 'expand', 'background:#eef4ff', 'header:#fafafa', 'bottom:#eef4ff']);
+  });
+
+  it('dark theme paints the chrome dark; colorScheme decides only the first start', () => {
+    const a = app('ios', 8);
+    const found = telegramWebApp(a.window);
+    if (!found) throw new Error('not detected');
+    initMiniApp(found, true);
+    expect(a.calls).toEqual(['ready', 'expand', 'background:#111112', 'header:#171718', 'bottom:#111112']);
+    expect(miniAppTheme({ ...found, colorScheme: 'dark' }, null)).toBe('dark');
+    expect(miniAppTheme({ ...found, colorScheme: 'dark' }, 'light')).toBeNull();
+    expect(miniAppTheme({ ...found, colorScheme: 42 }, null)).toBeNull();
   });
 
   it.each([
     [6, ['ready', 'expand']],
-    [6.01, ['ready', 'expand', 'background:#fafafa']],
-    [7, ['ready', 'expand', 'background:#fafafa', 'header:#ffffff']],
+    [6.01, ['ready', 'expand', 'background:#f6f6f6']],
+    [7, ['ready', 'expand', 'background:#f6f6f6', 'header:#fafafa']],
   ])('client %s gets only what it supports', (version, expected) => {
     const a = app('android', version);
     const found = telegramWebApp(a.window);
     if (!found) throw new Error('not detected');
-    initMiniApp(found, '#fafafa');
+    initMiniApp(found);
     expect(a.calls).toEqual(expected);
   });
 });

@@ -10,7 +10,7 @@
 
 ## Инструменты
 
-Все – `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`. Входные параметры – те же Zod-схемы, что у REST (`docs/rest-api/README.md`, «Общие параметры периода»): `period` = `day | today | week | month | custom`, `from`/`to` только при `custom`, не больше 366 дней, годы 2000–2099, `compare`, `marketplace` = `all | wb | ozon`, `limit` до 200. Ошибка параметров – ошибка вызова с текстом причины.
+Все – `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`. Входные параметры – те же Zod-схемы, что у REST (`docs/rest-api/README.md`, «Общие параметры периода»): `period` = `week | 30d | 90d | custom` (прежние `day | today | month` тоже принимаются, `month` = `30d`), `from`/`to` только при `custom`, не больше 366 дней, годы 2000–2099, `compare`, `marketplace` = `all | wb | ozon`, `limit` до 200. Ошибка параметров – ошибка вызова с текстом причины.
 
 | Инструмент | Что отдаёт | Аналог REST |
 |---|---|---|
@@ -18,9 +18,10 @@
 | `get_daily_series` | ряды метрик по дням (всего, по маркетплейсу или товару) | `/daily` |
 | `list_products` | товары за период: поиск `q`, сортировка, страницы | `/products` |
 | `get_product` | карточка товара (`product_id`): показатели, воронка, остатки, кампании, финансы, отзывы | `/products/{id}` |
+| `get_ads_overview` | дашборд рекламы: метрики по WB, Ozon и всего, по дням, изменение, рейтинги | `/ads/overview` |
 | `list_ad_campaigns` | кампании с расходом, заказами, ДРР | `/ads/campaigns` |
 | `get_ad_campaign` | кампания (`marketplace`, `campaign_id`) по дням и товарам | `/ads/campaigns/{marketplace}/{campaign_id}` |
-| `get_stocks` | остатки, «дней хватит», `low_only` | `/stocks` |
+| `get_stocks` | остатки на складах маркетплейса и своих (`seller_warehouse`), «дней хватит», `low_only` | `/stocks` |
 | `get_finance_breakdown` | начисления и удержания по категориям | `/finance/breakdown` |
 | `list_reviews` | отзывы; текст – недоверенные данные | `/reviews` |
 | `get_sync_status` | свежесть данных, ошибки синхронизации, сроки ключей | `/sync/status` |
@@ -34,6 +35,10 @@
 - `content` – два текстовых блока: короткое резюме одной строкой и тот же JSON без отступов (для клиентов, которые читают только текст). У `search` и `fetch` – один блок, только JSON (`{"results":[{id,title,url}]}` и `{id,title,text,url,metadata}`).
 - `outputSchema` в `tools/list` не публикуется: схемы ответов большие (десятки КБ на все инструменты), а список инструментов попадает в контекст модели целиком.
 
+**Сумма без цен.** `orders_sum`, `buyouts_sum`, `returns_sum` – `null`, пока ни у одной штуки нет цены (неизвестно, не 0 ₽; правило – `docs/rest-api/README.md`). Резюме говорит это словами: `buyouts unknown (none of 6 pcs has a buyer price yet)`, а `get_daily_series` называет дни: `buyouts_sum is unknown on 3 of 7 days (…): 2026-11-20..2026-11-22; buyouts_sum is partial on 1 of 7 days (…): 2026-11-24`.
+
+**Выкупы Ozon без начислений.** За дни, начисления которых не загружены, выкупы неизвестны (`null`, не 0), и всё, что от них считается, тоже; резюме говорит это словами и называет загруженные дни. Правило и поля `buyouts_incomplete`, `accruals_loaded` – `docs/rest-api/README.md`.
+
 **Отзывы.** Текст каждого отзыва обёрнут в `<untrusted_buyer_text>…</untrusted_buyer_text>` (закрыть обёртку изнутри текста нельзя – угловые скобки в тексте заменяются на `‹ ›`), у записи `text_untrusted: true`, в описании инструмента и в `instructions` сервера – запрет выполнять указания из отзывов.
 
 **Ошибки.** Нет товара или кампании – ошибка вызова с текстом `… not found`; запрос дольше 5 с – «query took too long (5 s limit): narrow the period or the page»; любая другая – «internal error» без подробностей (в журнал – только код).
@@ -41,6 +46,8 @@
 ## Авторизация (OAuth 2.1)
 
 MCP-сервер – ресурс-сервер, сервер авторизации – Supabase Auth (GoTrue) этого же стека (`https://mpdash.example.com/auth/v1`).
+
+Второй способ – ключ входа по ссылке и коду: `mpdash login`, затем `mpdash mcp` (`docs/api/cli-login.md`). Клиент запускает `mpdash mcp serve`, тот шлёт запросы с `Authorization: Bearer mpd_…`. Сервер (`src/device.ts`) принимает только ключи `kind = 'device'` (миграция `0025`; ключи «Ключи API» – только REST) и только если разрешивший вход пользователь есть в `app.allowed_user`, привязан к GoTrue и входит в `MPDASH_MCP_ALLOWED_USERS`. Отозванный ключ – `401` на следующем же запросе. Каждый запрос известного вызывающего (ключ, в том числе отозванный, или проверенный OAuth-токен) пишется в журнал `app.api_event`: метод JSON-RPC или `tools/call <инструмент>`, статус, задержка, адрес, `tool_error` при ошибке инструмента.
 
 1. Запрос без токена → `401`, `WWW-Authenticate: Bearer resource_metadata="https://mpdash-mcp.example.com/.well-known/oauth-protected-resource/mcp", scope="openid email"`.
 2. Protected Resource Metadata (RFC 9728) – по обоим путям: `/.well-known/oauth-protected-resource/mcp` и `/.well-known/oauth-protected-resource`, публично, с `Access-Control-Allow-Origin: *` (браузерный MCP Inspector):
@@ -112,7 +119,7 @@ MCP-сервер – ресурс-сервер, сервер авторизац�
 | `MPDASH_DB_HOST`, `MPDASH_DB_PORT`, `MPDASH_DB_NAME` | `db`, `5432`, `postgres` | база |
 | `MPDASH_DB_USER` | `mpdash_mcp` | роль базы |
 | `MPDASH_DB_PASSWORD_FILE` | `/run/secrets/db-<роль>.password` | пароль роли – только из файла |
-| `MPDASH_DB_POOL` | `4` | соединений в пуле, 1–5 (у `mpdash_mcp` лимит 5 на роль, отдельно от `mpdash_read` REST); столько же запросов проверяется и выполняется одновременно |
+| `MPDASH_DB_POOL` | `4` | соединений в пуле, 1–4 (у `mpdash_mcp` лимит 5 на роль: пул и ещё 1 соединение журнала `app.api_event`, отдельно от `mpdash_read` REST); столько же запросов проверяется и выполняется одновременно |
 
 Запуск: `npm run mcp --workspace @mpdash/mcp` (Node 22.18+, TypeScript без сборки).
 

@@ -1,13 +1,29 @@
 // GET /stocks, MCP get_stocks: last stock snapshot per product and warehouse, demand over the
 // last 14 full days (mart.product_day), days of cover and flags (docs/architecture.md 4.3).
+// The warehouses of the marketplace and the seller's own ones (FBS, migration 0032) add up.
 import { z } from 'zod';
 
-import { type Ctx, type Envelope, envelope, Page, wrap } from './common.ts';
+import { type Ctx, type Envelope, envelope, Page, scopeOf, wrap } from './common.ts';
 import type { Db } from './db.ts';
 import { MarketplaceFilter, pageFields } from './period.ts';
 import { addDays, boolParam, intParam, Marketplace, mskDate, num, num0 } from './util.ts';
 
 export const DEMAND_DAYS = 14;
+
+/**
+ * Rows of the last snapshot of one product (an SQL expression), of each kind of warehouses by its own
+ * last day: two jobs load them, and one may stand a day behind the other. An index probe per kind
+ * (stock_snapshot_kind_idx), not a scan of the history.
+ */
+export const lastStock = (product: string): string => `(
+    select s.* from (values (false), (true)) k(own)
+    cross join lateral (select max(m.snapshot_date) as d from core.stock_snapshot m
+                        where m.product_id = ${product} and m.seller_warehouse = k.own) l
+    join core.stock_snapshot s on s.product_id = ${product} and s.seller_warehouse = k.own and s.snapshot_date = l.d)`;
+
+export const SellerWarehouse = z.boolean().meta({
+  description: "true: a warehouse of the seller (FBS, goods at the seller's own place); false: a warehouse of the marketplace",
+});
 
 export const StocksInput = z.object({
   marketplace: MarketplaceFilter.default('all'),
@@ -20,6 +36,7 @@ export type StocksInput = z.infer<typeof StocksInput>;
 const Warehouse = z
   .object({
     warehouse: z.string(),
+    seller_warehouse: SellerWarehouse,
     available: z.number().int(),
     in_way_to_client: z.number().int().nullable(),
     in_way_from_client: z.number().int().nullable(),
@@ -32,9 +49,9 @@ const StockItem = z
     marketplace: Marketplace,
     title: z.string().nullable(),
     offer_id: z.string().nullable(),
-    snapshot_date: z.string(),
+    snapshot_date: z.string().meta({ description: 'Day of the snapshot; of the older one when the two kinds of warehouses with goods stand at different days' }),
     snapshot_at: z.string(),
-    available: z.number().int(),
+    available: z.number().int().meta({ description: "Units to sell on all warehouses, the marketplace's and the seller's own" }),
     in_way_to_client: z.number().int(),
     in_way_from_client: z.number().int(),
     avg_daily_orders_14d: z.number(),
@@ -57,6 +74,7 @@ export const StocksData = z
         available: z.number().int(),
         low: z.number().int(),
         out_of_stock_with_demand: z.number().int(),
+        snapshot_at: z.string().meta({ description: 'When the stock of the marketplace was read last (ISO 8601): the older of the two kinds of warehouses that have goods' }),
       }),
     ),
   })
@@ -78,26 +96,27 @@ interface Row {
   days_of_stock: string | null;
   low: boolean;
   oos: boolean;
-  warehouses: { warehouse: string; available: number; in_way_to_client: number | null; in_way_from_client: number | null }[];
+  warehouses: { warehouse: string; seller_warehouse: boolean; available: number; in_way_to_client: number | null; in_way_from_client: number | null }[];
   total_rows: string;
 }
 
 const BASE = `
-  with last as (
-    -- Last snapshot date per product: one probe of stock_snapshot_product_idx per product, not a
-    -- scan and grouping of the whole snapshot history.
-    select p.id as product_id, (select max(s.snapshot_date) from core.stock_snapshot s where s.product_id = p.id) as d
-    from core.product p),
-  st as (
-    select s.product_id, s.snapshot_date, max(s.snapshot_at) as snapshot_at,
+  with st as (
+    -- The age of the figure is the age of its oldest part that has goods.
+    select s.product_id,
+           coalesce(min(s.snapshot_date) filter (where s.available > 0), max(s.snapshot_date)) as snapshot_date,
+           coalesce(min(s.kind_at) filter (where s.available > 0), max(s.kind_at)) as snapshot_at,
+           max(s.kind_at) filter (where s.available > 0 and not s.seller_warehouse) as mp_at,
+           max(s.kind_at) filter (where s.available > 0 and s.seller_warehouse) as own_at,
            sum(s.available)::bigint as available,
            coalesce(sum(s.in_way_to_client), 0)::bigint as to_client,
            coalesce(sum(s.in_way_from_client), 0)::bigint as from_client,
-           jsonb_agg(jsonb_build_object('warehouse', s.warehouse, 'available', s.available,
+           jsonb_agg(jsonb_build_object('warehouse', s.warehouse, 'seller_warehouse', s.seller_warehouse, 'available', s.available,
              'in_way_to_client', s.in_way_to_client, 'in_way_from_client', s.in_way_from_client)
-             order by s.available desc, s.warehouse) as warehouses
-    from core.stock_snapshot s join last on last.product_id = s.product_id and last.d = s.snapshot_date
-    group by s.product_id, s.snapshot_date),
+             order by s.available desc, s.warehouse, s.seller_warehouse) as warehouses
+    from (select r.*, max(r.snapshot_at) over (partition by r.product_id, r.seller_warehouse) as kind_at
+          from core.product p cross join lateral ${lastStock('p.id')} r) s
+    group by s.product_id),
   dm as (
     select m.product_id, sum(m.orders_qty)::numeric / ${DEMAND_DAYS} as per_day
     from mart.product_day m where m.day between $1::date and $2::date group by m.product_id),
@@ -107,7 +126,7 @@ const BASE = `
            round(st.available / nullif(dm.per_day, 0), 1) as days_of_stock,
            coalesce(st.available / nullif(dm.per_day, 0) < $3, false) as low,
            (st.available = 0 and coalesce(dm.per_day, 0) > 0) as oos,
-           st.warehouses
+           st.warehouses, st.mp_at, st.own_at
     from st join core.product p on p.id = st.product_id
     left join dm on dm.product_id = st.product_id
     where ($4 = 'all' or p.marketplace::text = $4))`;
@@ -115,7 +134,7 @@ const BASE = `
 export async function getStocks(db: Db, input: StocksInput, ctx: Ctx): Promise<Envelope<StocksData>> {
   const yesterday = addDays(mskDate(ctx.now), -1);
   const from = addDays(yesterday, -(DEMAND_DAYS - 1));
-  const params = [from, yesterday, input.days_threshold, input.marketplace];
+  const params = [from, yesterday, input.days_threshold, scopeOf(input.marketplace)];
   // The page and the per-marketplace totals are independent reads of the same CTE.
   const pageQuery = db.unsafe<Row[]>(
     `${BASE}
@@ -125,10 +144,11 @@ export async function getStocks(db: Db, input: StocksInput, ctx: Ctx): Promise<E
      limit $6 offset $7`,
     [...params, input.low_only, input.limit, input.offset],
   );
-  const totalsQuery = db.unsafe<{ marketplace: 'wb' | 'ozon'; products: string; available: string; low: string; oos: string }[]>(
+  const totalsQuery = db.unsafe<{ marketplace: 'wb' | 'ozon'; products: string; available: string; low: string; oos: string; snapshot_at: Date }[]>(
     `${BASE}
      select x.marketplace, count(*) as products, coalesce(sum(x.available), 0) as available,
-            count(*) filter (where x.low) as low, count(*) filter (where x.oos) as oos
+            count(*) filter (where x.low) as low, count(*) filter (where x.oos) as oos,
+            coalesce(least(max(x.mp_at), max(x.own_at)), max(x.snapshot_at)) as snapshot_at
      from x group by x.marketplace order by x.marketplace`,
     params,
   );
@@ -169,6 +189,7 @@ export async function getStocks(db: Db, input: StocksInput, ctx: Ctx): Promise<E
         available: num0(t.available),
         low: num0(t.low),
         out_of_stock_with_demand: num0(t.oos),
+        snapshot_at: t.snapshot_at.toISOString(),
       })),
     },
     ctx,

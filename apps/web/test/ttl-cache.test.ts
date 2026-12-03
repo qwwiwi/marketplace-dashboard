@@ -64,3 +64,43 @@ describe('TtlCache', () => {
     expect(await cache.get('a', async () => 2)).toBe(2);
   });
 });
+
+describe('TtlCache expiry', () => {
+  it('drops expired entries on insert, so keys never asked again do not stay for ever', async () => {
+    const c = clock();
+    const cache = new TtlCache<number>({ ttlMs: 1000, max: 100, now: c.now });
+    await cache.get('a', async () => 1);
+    await cache.get('b', async () => 2);
+    c.tick(1500);
+    await cache.get('c', async () => 3);
+    // a and b are older than the TTL and nobody asks for them: only the new entry remains.
+    expect(cache.size()).toBe(1);
+  });
+
+  it('keeps entries that are still fresh when it drops the old ones', async () => {
+    const c = clock();
+    const cache = new TtlCache<number>({ ttlMs: 1000, max: 100, now: c.now });
+    await cache.get('a', async () => 1);
+    c.tick(600);
+    await cache.get('b', async () => 2);
+    c.tick(600);
+    await cache.get('c', async () => 3);
+    // a is 1200 old (gone), b is 600 old (kept), c is new.
+    expect(cache.size()).toBe(2);
+    expect(await cache.get('b', async () => 20)).toBe(2);
+  });
+
+  it('drops an expired entry that sits behind a fresh one after the clock went back', async () => {
+    const c = clock();
+    const cache = new TtlCache<number>({ ttlMs: 1000, max: 100, now: c.now });
+    c.tick(600);
+    await cache.get('a', async () => 1);
+    c.tick(-600);
+    await cache.get('b', async () => 2);
+    c.tick(1200);
+    await cache.get('c', async () => 3);
+    // At 1200: a is 600 old (kept), b is 1200 old (gone although it sits behind a), c is new.
+    expect(cache.size()).toBe(2);
+    expect(await cache.get('b', async () => 20)).toBe(20);
+  });
+});

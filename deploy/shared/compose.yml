@@ -14,7 +14,7 @@
 #     bot (api.telegram.org);
 #   - every service: cpus, mem_limit (= memswap_limit), pids_limit, restart unless-stopped
 #     (one-off `migrate`: "no"), json-file logs with rotation, no-new-privileges;
-#     total of the long-running services ≤ 3 CPU and ≤ 5 GiB (now 2.9 CPU, 3808 MiB);
+#     total of the long-running services ≤ 3 CPU and ≤ 5 GiB (now 2.9 CPU, 4832 MiB);
 #   - read-only root file system except db (Postgres writes its run dir and config) and
 #     api-gw (its entrypoint renders /etc/envoy/lds.yaml);
 #   - upstream images pinned by digest (same as deploy/compose.yml); the app image
@@ -24,13 +24,15 @@
 #     with their host owner and mode: each one is 0600 and owned by the uid of the one
 #     service that reads it (worker 10001, api 10002, mcp 10003, web 10004, bot 10005; up.sh);
 #     web reads its own copy of the bot token (web-telegram-bot.token).
-#   - variables come from /srv/mpdash/secrets/stack.env (--env-file, deploy/shared/lib.sh).
+#   - variables come from /srv/mpdash/secrets/stack.env (--env-file, deploy/shared/lib.sh). Project,
+#     host ports and bridges have the defaults above; a second install on the host has its own in its
+#     stack.env (MPDASH_PROJECT, MPDASH_PORT_*, MPDASH_BRIDGE_*, written by up.sh – never by hand).
 #
 # CPU / memory budget:  db 1.0/1536  auth 0.25/192  rest 0.1/96  api-gw 0.25/192
-#   worker 0.35/512  api 0.25/384  mcp 0.25/256  web 0.4/512  bot 0.05/128 = 2.9 CPU, 3808 MiB
-#   migrate (one-off, profile ops) 0.1/256                                 = 3.0 CPU, 4064 MiB
+#   worker 0.35/1536  api 0.25/384  mcp 0.25/256  web 0.4/512  bot 0.05/128 = 2.9 CPU, 4832 MiB
+#   migrate (one-off, profile ops) 0.1/256                                  = 3.0 CPU, 5088 MiB
 
-name: mpdash
+name: ${MPDASH_PROJECT:-mpdash}
 
 x-logging: &default-logging
   driver: json-file
@@ -44,6 +46,8 @@ x-app-env: &app-env
   MPDASH_DB_NAME: ${POSTGRES_DB}
   MPDASH_AUTH_ISSUER: https://${MPDASH_WEB_DOMAIN:?}/auth/v1
   MPDASH_AUTH_JWKS_URL: http://auth:9999/.well-known/jwks.json
+  # wb,ozon | ozon | wb; "-" and not ":-": an empty value must stop the services.
+  MPDASH_MARKETPLACES: ${MPDASH_MARKETPLACES-wb,ozon}
   NODE_ENV: production
   HOME: /tmp
 
@@ -239,7 +243,7 @@ services:
           - kong
       edge: {}
     ports:
-      - "127.0.0.1:18300:8080"
+      - "127.0.0.1:${MPDASH_PORT_GW:-18300}:8080"
     dns_opt:
       - ndots:1
     dns_search: .
@@ -269,6 +273,9 @@ services:
     image: mpdash-app:${MPDASH_APP_TAG}
     pull_policy: never
     restart: unless-stopped
+    # 0 in the stack.env of a demo (up.sh): `docker compose up` makes no worker container there.
+    deploy:
+      replicas: ${MPDASH_WORKER_REPLICAS:-1}
     logging: *default-logging
     mem_limit: 1536m
     memswap_limit: 1536m
@@ -357,7 +364,7 @@ services:
       - internal
       - edge
     ports:
-      - "127.0.0.1:18301:8080"
+      - "127.0.0.1:${MPDASH_PORT_API:-18301}:8080"
     working_dir: /app
     command: ["node", "apps/api/src/main.ts"]
     healthcheck:
@@ -404,7 +411,7 @@ services:
       - internal
       - edge
     ports:
-      - "127.0.0.1:18302:8080"
+      - "127.0.0.1:${MPDASH_PORT_MCP:-18302}:8080"
     working_dir: /app
     command: ["node", "apps/mcp/src/main.ts"]
     healthcheck:
@@ -452,7 +459,7 @@ services:
       - internal
       - edge
     ports:
-      - "127.0.0.1:18303:3000"
+      - "127.0.0.1:${MPDASH_PORT_WEB:-18303}:3000"
     working_dir: /app/web
     command: ["node", "apps/web/server.js"]
     healthcheck:
@@ -475,6 +482,9 @@ services:
       MPDASH_TELEGRAM_BOT_TOKEN_FILE: /run/secrets/web-telegram-bot.token
       MPDASH_SUPABASE_SERVICE_KEY_FILE: /run/secrets/web-service-role.key
       MPDASH_TG_INITDATA_MAX_AGE_SEC: ${MPDASH_TG_INITDATA_MAX_AGE_SEC:-3600}
+      # Addresses in the device login, the served CLI and «Подключения и API».
+      MPDASH_PUBLIC_URL: https://${MPDASH_WEB_DOMAIN:?}
+      MPDASH_MCP_PUBLIC_URL: https://${MPDASH_MCP_DOMAIN:?}/mcp
     secrets:
       - db-mpdash_app.password
       - web-anon.key
@@ -513,6 +523,7 @@ services:
       NODE_ENV: production
       HOME: /tmp
       MPDASH_WEB_URL: https://${MPDASH_WEB_DOMAIN:?}
+      MPDASH_MARKETPLACES: ${MPDASH_MARKETPLACES-wb,ozon}
       # Comma-separated Telegram ids. Empty: nobody has access / nobody gets requests.
       MPDASH_BOT_ALLOWED_TG_IDS: ${MPDASH_BOT_ALLOWED_TG_IDS:-}
       MPDASH_BOT_ADMIN_TG_IDS: ${MPDASH_BOT_ADMIN_TG_IDS:-}
@@ -539,12 +550,13 @@ secrets:
     file: ${MPDASH_SECRETS_DIR}/web-service-role.key
   web-telegram-bot.token:
     file: ${MPDASH_SECRETS_DIR}/web-telegram-bot.token
+  # The keys of a marketplace the install does not have: up.sh writes /dev/null into stack.env, no file needed.
   wildberries-api.key:
-    file: ${MPDASH_SECRETS_DIR}/wildberries-api.key
+    file: ${MPDASH_FILE_WB_KEY:-${MPDASH_SECRETS_DIR}/wildberries-api.key}
   ozon-seller-api.env:
-    file: ${MPDASH_SECRETS_DIR}/ozon-seller-api.env
+    file: ${MPDASH_FILE_OZON_SELLER:-${MPDASH_SECRETS_DIR}/ozon-seller-api.env}
   ozon-performance-api.env:
-    file: ${MPDASH_SECRETS_DIR}/ozon-performance-api.env
+    file: ${MPDASH_FILE_OZON_PERF:-${MPDASH_SECRETS_DIR}/ozon-performance-api.env}
   telegram-bot.token:
     file: ${MPDASH_SECRETS_DIR}/telegram-bot.token
 
@@ -556,15 +568,15 @@ networks:
   internal:
     internal: true
     driver_opts:
-      com.docker.network.bridge.name: br-mpd-int
+      com.docker.network.bridge.name: ${MPDASH_BRIDGE_INT:-br-mpd-int}
   # Only for port publishing to 127.0.0.1 (Docker publishes no port of a container that is
   # only on an internal network, so this one cannot be internal). No masquerade: packets from
   # these containers to the outside leave with a private source address and get no answer.
   edge:
     driver_opts:
-      com.docker.network.bridge.name: br-mpd-edge
+      com.docker.network.bridge.name: ${MPDASH_BRIDGE_EDGE:-br-mpd-edge}
       com.docker.network.bridge.enable_ip_masquerade: "false"
   # Worker (WB / Ozon APIs) and bot (Telegram Bot API); needs the internet, so not internal.
   egress:
     driver_opts:
-      com.docker.network.bridge.name: br-mpd-egress
+      com.docker.network.bridge.name: ${MPDASH_BRIDGE_EGRESS:-br-mpd-egress}

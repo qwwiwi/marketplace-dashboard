@@ -27,6 +27,17 @@ export interface LogFields {
   applied?: number;
   skipped?: number;
   version?: string;
+  rows?: number;
+  metrics?: string[]; // metric names of Ozon analytics/data (constants of ozon.ts)
+  // Ozon accrual type of the public /v1/finance/accrual/types dictionary: id and name, no money
+  // of a buyer, no key; the name is cut to 120 characters.
+  type_id?: string;
+  type_name?: string;
+  category?: string;
+  amount?: string;
+  ledger?: 'daily' | 'weekly';
+  unit_status?: string; // ops.ingest_unit: status and reason, both closed lists
+  unit_reason?: string;
 }
 
 export type LogEvent =
@@ -39,10 +50,20 @@ export type LogEvent =
   | 'http.refused'
   | 'backfill.enqueued'
   | 'backfill.reset'
+  | 'job.stale_closed'
   | 'keys.checked'
+  | 'keys.catch_up'
   | 'migrate.apply'
   | 'migrate.done'
-  | 'qa.result';
+  | 'qa.result'
+  | 'ozon.analytics.basic_metrics'
+  | 'ozon.analytics.unlabelled'
+  | 'ozon.finance.unmapped'
+  | 'ozon.sku.moved'
+  | 'wb.finance.ledger'
+  | 'ingest.unit'
+  | 'ingest.unreadable'
+  | 'ingest.other_cabinet';
 
 export type LogSink = (line: string) => void;
 

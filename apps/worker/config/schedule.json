@@ -13,6 +13,7 @@
         { "job": "ozon.postings_fbo", "days": 3 },
         { "job": "ozon.postings_fbs", "days": 3 },
         { "job": "ozon.stocks" },
+        { "job": "ozon.stocks_fbs" },
         { "job": "ozon_perf.ads", "days": 2 },
         { "job": "mart.recompute", "days": 3 }
       ]
@@ -49,6 +50,7 @@
         { "job": "ozon_perf.ads", "days": 14 },
         { "job": "mart.recompute", "days": 35 },
         { "job": "ops.raw_cleanup" },
+        { "job": "ops.journal_cleanup" },
         { "job": "qa.wb_finance_week" },
         { "job": "qa.mart_gaps" },
         { "job": "qa.stocks_fresh" },

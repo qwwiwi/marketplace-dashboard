@@ -3,6 +3,7 @@ import { redirect } from 'next/navigation';
 
 import { brand } from '@mpdash/queries/brand';
 
+import { LogoMark } from '@/components/logo.tsx';
 import { safeNextPath } from '@/lib/auth.ts';
 import { telegramLoginConfig } from '@/lib/env.ts';
 import { getViewer } from '@/lib/session.ts';
@@ -30,7 +31,7 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
     <main className="auth-wrap">
       <div className="auth-card">
         <div className="auth-logo">
-          <img src="/brand/icon-112.png" width={56} height={56} alt="" />
+          <LogoMark size={56} />
           <div>
             <b>{brand.name}</b>
             <span className="muted small">{brand.description}</span>

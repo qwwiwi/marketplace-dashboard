@@ -63,6 +63,9 @@ export const wbOrderFeed = z.looseObject({
         cancelType: optStr,
         warehouseName: optStr,
         warehouseRegion: optStr,
+        // «Цена продавца со скидкой продавца (без учёта скидки WB Клуба …)» – предельная цена
+        // (the order feed specification). ASSUMED until the first live answer shows it.
+        sellerPrice: optMoney,
       }),
     ),
   }),
@@ -169,7 +172,7 @@ export const wbItemReturns = z.union([wbReturnRows, z.looseObject({ report: wbRe
 // 7.1: funnel by day. ASSUMED: {data: [{product, history}]}; plain array accepted too.
 const wbFunnelItems = z.array(
   z.looseObject({
-    product: z.looseObject({ nmId: z.number().int() }),
+    product: z.looseObject({ nmId: z.number().int(), title: optStr, vendorCode: optStr, brandName: optStr, subjectName: optStr }),
     history: z.array(
       z.looseObject({
         date: z.string(),
@@ -252,6 +255,7 @@ export const wbCards = z.looseObject({
       brand: optStr,
       title: optStr,
       subjectName: optStr,
+      photos: z.unknown().optional(), // read by sources/photo.ts
       sizes: z
         .array(z.looseObject({ chrtID: optInt, techSize: optStr, skus: z.array(z.string()).nullish() }))
         .nullish(),

@@ -1,0 +1,488 @@
+name: mpdash
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+x-app-env: &app-env
+  MPDASH_DB_HOST: db
+  MPDASH_DB_PORT: 5432
+  MPDASH_DB_NAME: postgres
+  MPDASH_AUTH_ISSUER: https://mpdash.seller.test/auth/v1
+  MPDASH_AUTH_JWKS_URL: http://auth:9999/.well-known/jwks.json
+  MPDASH_MARKETPLACES: wb,ozon
+  NODE_ENV: production
+  HOME: /tmp
+services:
+  db:
+    image: supabase/postgres:17.6.1.136@sha256:f371b5f3f2ac0a05703f33d6e6134515fb2498cab708fb948a0aeb7481467c00
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 1.0
+    pids_limit: 256
+    security_opt:
+      - "no-new-privileges:true"
+    shm_size: 256m
+    networks:
+      - internal
+    volumes:
+      - ../supabase/volumes/db/roles.sql:/docker-entrypoint-initdb.d/init-scripts/99-roles.sql:ro
+      - ../supabase/volumes/db/jwt.sql:/docker-entrypoint-initdb.d/init-scripts/99-jwt.sql:ro
+      - ../supabase/volumes/db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - type: bind
+        source: /srv/mpdash/data/db
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/mpdash/data/db-config
+        target: /etc/postgresql-custom
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      PGPORT: 5432
+      POSTGRES_PORT: 5432
+      PGPASSWORD: genPOSTGRESPASSWORD
+      POSTGRES_PASSWORD: genPOSTGRESPASSWORD
+      AUTH_ADMIN_DB_PASSWORD: genAUTHADMINDBPASSWORD
+      AUTHENTICATOR_DB_PASSWORD: genAUTHENTICATORDBPASSWORD
+      PGDATABASE: postgres
+      POSTGRES_DB: postgres
+      JWT_EXP: 3600
+    command:
+      [
+        "postgres",
+        "-c", "config_file=/etc/postgresql/postgresql.conf",
+        "-c", "shared_buffers=384MB",
+        "-c", "max_connections=60",
+        "-c", "max_wal_size=1GB",
+        "-c", "wal_keep_size=0",
+        "-c", "archive_mode=off",
+        "-c", "log_statement=none",
+        "-c", "log_min_error_statement=panic",
+        "-c", "log_min_duration_statement=-1",
+        "-c", "log_min_duration_sample=-1",
+        "-c", "log_statement_sample_rate=0",
+        "-c", "pg_stat_statements.track_utility=off",
+        "-c", "pgaudit.log=none"
+      ]
+  auth:
+    image: supabase/gotrue:v2.199.0@sha256:85c8323c05854ba911a8b2968c513e7e1b4cf7ebf75a30124ae923e7127cf01f
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.25
+    pids_limit: 128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9999/health"]
+      timeout: 5s
+      interval: 5s
+      retries: 3
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: https://mpdash.seller.test/auth/v1
+      GOTRUE_RATE_LIMIT_HEADER: X-Forwarded-For
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:genAUTHADMINDBPASSWORD@db:5432/postgres
+      GOTRUE_DB_MAX_POOL_SIZE: 10
+      GOTRUE_DB_MAX_IDLE_POOL_SIZE: 10
+      GOTRUE_SITE_URL: https://mpdash.seller.test
+      GOTRUE_URI_ALLOW_LIST: https://mpdash.seller.test/**
+      GOTRUE_DISABLE_SIGNUP: true
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_EXP: 3600
+      GOTRUE_JWT_SECRET: genJWTSECRET
+      GOTRUE_JWT_KEYS: genJWTKEYS
+      GOTRUE_JWT_ISSUER: https://mpdash.seller.test/auth/v1
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: true
+      GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED: "false"
+      GOTRUE_MAILER_AUTOCONFIRM: false
+      GOTRUE_EXTERNAL_PHONE_ENABLED: "false"
+      GOTRUE_SMS_AUTOCONFIRM: "false"
+      GOTRUE_MAILER_URLPATHS_INVITE: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_CONFIRMATION: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_RECOVERY: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_EMAIL_CHANGE: /auth/v1/verify
+      GOTRUE_OAUTH_SERVER_ENABLED: true
+      GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH: /oauth/consent
+      GOTRUE_OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION: false
+      GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN_ENABLED: false
+      GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN_URI: pg-functions://postgres/app/mcp_access_token_hook
+  rest:
+    image: postgrest/postgrest:v14.18@sha256:c7cd7e265a85b05248abf53f4473fcec7e327c282d0bd0cf60f1551996d09fcf
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: 0.1
+    pids_limit: 64
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - internal
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "postgrest", "--ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+    environment:
+      PGRST_DB_URI: postgres://authenticator:genAUTHENTICATORDBPASSWORD@db:5432/postgres
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_MAX_ROWS: 1000
+      PGRST_DB_POOL: 2
+      PGRST_DB_EXTRA_SEARCH_PATH: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_ADMIN_SERVER_PORT: 3001
+      PGRST_ADMIN_SERVER_HOST: localhost
+      PGRST_JWT_SECRET: genJWTJWKS
+      PGRST_APP_SETTINGS_JWT_EXP: 3600
+    command: ["postgrest"]
+  api-gw:
+    image: envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.25
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      auth:
+        condition: service_healthy
+    networks:
+      internal:
+        aliases:
+          - envoy
+          - kong
+      edge: {}
+    ports:
+      - "127.0.0.1:18300:8080"
+    dns_opt:
+      - ndots:1
+    dns_search: .
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c '</dev/tcp/127.0.0.1/8080' && timeout 1 bash -c '</dev/tcp/127.0.0.1/8000' && timeout 1 bash -c '</dev/tcp/127.0.0.1/8001'"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    volumes:
+      - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ../supabase/volumes/api/envoy/cds.yaml:/etc/envoy/cds.yaml:ro
+      - ../supabase/volumes/api/envoy/lds.template.yaml:/etc/envoy/lds.template.yaml:ro
+      - ../supabase/volumes/api/envoy/docker-entrypoint.sh:/docker-entrypoint.sh:ro
+    environment:
+      ANON_KEY: genANONKEY
+      SERVICE_ROLE_KEY: genSERVICEROLEKEY
+      SUPABASE_PUBLISHABLE_KEY: ""
+      SUPABASE_SECRET_KEY: ""
+      ANON_KEY_ASYMMETRIC: genANONKEYASYMMETRIC
+      SERVICE_ROLE_KEY_ASYMMETRIC: genSERVICEROLEKEYASYMMETRIC
+      SUPABASE_PUBLIC_URL: https://mpdash.seller.test
+      DASHBOARD_USERNAME: mpdash-admin
+      DASHBOARD_PASSWORD: genDASHBOARDPASSWORD
+    entrypoint: ["/bin/sh", "/docker-entrypoint.sh"]
+  worker:
+    image: mpdash-app:t1
+    pull_policy: never
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+    logging: *default-logging
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 0.35
+    pids_limit: 128
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+      - egress
+    working_dir: /app
+    command: ["node", "apps/worker/src/main.ts", "run"]
+    environment:
+      <<: *app-env
+      MPDASH_DB_USER: mpdash_sync
+      NODE_OPTIONS: --max-old-space-size=1200
+    secrets:
+      - db-mpdash_sync.password
+      - wildberries-api.key
+      - ozon-seller-api.env
+      - ozon-performance-api.env
+  migrate:
+    image: mpdash-app:t1
+    pull_policy: never
+    profiles: [ops]
+    restart: "no"
+    logging: *default-logging
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.1
+    pids_limit: 64
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    network_mode: "service:db"
+    working_dir: /app
+    entrypoint: ["node", "apps/worker/src/main.ts"]
+    command: ["migrate"]
+    environment:
+      <<: *app-env
+      MPDASH_DB_HOST: 127.0.0.1
+    secrets:
+      - db-supabase_admin.password
+  api:
+    image: mpdash-app:t1
+    pull_policy: never
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 0.25
+    pids_limit: 128
+    user: "10002:10002"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      db:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+    networks:
+      - internal
+      - edge
+    ports:
+      - "127.0.0.1:18301:8080"
+    working_dir: /app
+    command: ["node", "apps/api/src/main.ts"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(8080, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    environment:
+      <<: *app-env
+      MPDASH_DB_USER: mpdash_read
+      MPDASH_EDGE_SECRET: 0000000000000000000000000000000000000000000000000000000000000001
+      MPDASH_API_HOST: 0.0.0.0
+      MPDASH_API_PORT: 8080
+      MPDASH_API_TRUST_PROXY: "1"
+    secrets:
+      - db-mpdash_read.password
+  mcp:
+    image: mpdash-app:t1
+    pull_policy: never
+    profiles: [mcp]
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.25
+    pids_limit: 128
+    user: "10003:10003"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      db:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+    networks:
+      - internal
+      - edge
+    ports:
+      - "127.0.0.1:18302:8080"
+    working_dir: /app
+    command: ["node", "apps/mcp/src/main.ts"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(8080, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    environment:
+      <<: *app-env
+      MPDASH_DB_USER: mpdash_mcp
+      MPDASH_EDGE_SECRET: 0000000000000000000000000000000000000000000000000000000000000001
+      MPDASH_MCP_HOST: 0.0.0.0
+      MPDASH_MCP_PORT: 8080
+      MPDASH_MCP_TRUST_PROXY: "1"
+      MPDASH_MCP_ALLOWED_USERS: 
+      MPDASH_MCP_RESOURCE: https://mcp.mpdash.seller.test/mcp
+      MPDASH_MCP_DOCS_URL: https://mpdash.seller.test/api/docs
+      MPDASH_MCP_LOG_KEY_FILE: /run/secrets/mcp-log.key
+    secrets:
+      - db-mpdash_mcp.password
+      - mcp-log.key
+  web:
+    image: mpdash-app:t1
+    pull_policy: never
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.4
+    pids_limit: 256
+    user: "10004:10004"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      db:
+        condition: service_healthy
+      api-gw:
+        condition: service_healthy
+    networks:
+      - internal
+      - edge
+    ports:
+      - "127.0.0.1:18303:3000"
+    working_dir: /app/web
+    command: ["node", "apps/web/server.js"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(3000, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    environment:
+      <<: *app-env
+      NEXT_TELEMETRY_DISABLED: "1"
+      HOSTNAME: 0.0.0.0
+      PORT: 3000
+      MPDASH_DB_USER: mpdash_app
+      MPDASH_EDGE_SECRET: 0000000000000000000000000000000000000000000000000000000000000001
+      MPDASH_SUPABASE_URL: http://api-gw:8000
+      MPDASH_SUPABASE_ANON_KEY_FILE: /run/secrets/web-anon.key
+      MPDASH_TELEGRAM_BOT_TOKEN_FILE: /run/secrets/web-telegram-bot.token
+      MPDASH_SUPABASE_SERVICE_KEY_FILE: /run/secrets/web-service-role.key
+      MPDASH_TG_INITDATA_MAX_AGE_SEC: 3600
+      MPDASH_PUBLIC_URL: https://mpdash.seller.test
+      MPDASH_MCP_PUBLIC_URL: https://mcp.mpdash.seller.test/mcp
+    secrets:
+      - db-mpdash_app.password
+      - web-anon.key
+      - web-service-role.key
+      - web-telegram-bot.token
+  bot:
+    image: mpdash-app:t1
+    pull_policy: never
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.05
+    pids_limit: 64
+    user: "10005:10005"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=1m,mode=1777
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - egress
+    working_dir: /app
+    command: ["node", "apps/bot/src/main.ts"]
+    healthcheck:
+      test: ["CMD-SHELL", "find /tmp/bot-heartbeat -mmin -3 | grep -q ."]
+      start_period: 60s
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    environment:
+      NODE_ENV: production
+      HOME: /tmp
+      MPDASH_WEB_URL: https://mpdash.seller.test
+      MPDASH_MARKETPLACES: wb,ozon
+      MPDASH_BOT_ALLOWED_TG_IDS: 
+      MPDASH_BOT_ADMIN_TG_IDS: 
+    secrets:
+      - telegram-bot.token
+secrets:
+  db-supabase_admin.password:
+    file: /srv/mpdash/secrets/db-supabase_admin.password
+  db-mpdash_sync.password:
+    file: /srv/mpdash/secrets/db-mpdash_sync.password
+  db-mpdash_read.password:
+    file: /srv/mpdash/secrets/db-mpdash_read.password
+  db-mpdash_app.password:
+    file: /srv/mpdash/secrets/db-mpdash_app.password
+  db-mpdash_mcp.password:
+    file: /srv/mpdash/secrets/db-mpdash_mcp.password
+  mcp-log.key:
+    file: /srv/mpdash/secrets/mcp-log.key
+  web-anon.key:
+    file: /srv/mpdash/secrets/web-anon.key
+  web-service-role.key:
+    file: /srv/mpdash/secrets/web-service-role.key
+  web-telegram-bot.token:
+    file: /srv/mpdash/secrets/web-telegram-bot.token
+  wildberries-api.key:
+    file: /srv/mpdash/secrets/wildberries-api.key
+  ozon-seller-api.env:
+    file: /srv/mpdash/secrets/ozon-seller-api.env
+  ozon-performance-api.env:
+    file: /srv/mpdash/secrets/ozon-performance-api.env
+  telegram-bot.token:
+    file: /srv/mpdash/secrets/telegram-bot.token
+networks:
+  internal:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-mpd-int
+  edge:
+    driver_opts:
+      com.docker.network.bridge.name: br-mpd-edge
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  egress:
+    driver_opts:
+      com.docker.network.bridge.name: br-mpd-egress

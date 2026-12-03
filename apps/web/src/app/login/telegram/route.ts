@@ -4,7 +4,7 @@ import { type NextRequest, NextResponse } from 'next/server';
 import { EDGE_HEADER, edgeAllowed } from '@mpdash/queries/edge';
 
 import { authConfig, edgeSecret } from '@/lib/env.ts';
-import { clientKey } from '@/lib/login-limit.ts';
+import { limiterKey } from '@/lib/login-limit.ts';
 import { sameOrigin, telegramLoginReply, tgLoginLimiter } from '@/lib/tg-login.ts';
 import { isTgNonce, TG_NONCE_COOKIE, tgNonceCookieOptions } from '@/lib/tg-nonce.ts';
 import { type PendingCookie, readCapped, requestClient, telegramDeps, withCookies } from '@/lib/tg-session.ts';
@@ -30,7 +30,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
   const pending: PendingCookie[] = [];
   const bound = isTgNonce(request.cookies.get(TG_NONCE_COOKIE)?.value);
-  const reply = await telegramLoginReply(body, clientKey(h.get('x-forwarded-for')), tgLoginLimiter(), telegramDeps(requestClient(request, pending)), bound);
+  const reply = await telegramLoginReply(body, limiterKey(h.get('x-forwarded-for')), tgLoginLimiter(), telegramDeps(requestClient(request, pending)), bound);
   const res = withCookies(NextResponse.json(reply.body, { status: reply.status }), pending);
   // The nonce is spent by a successful login.
   if (reply.status === 200) res.cookies.set(TG_NONCE_COOKIE, '', tgNonceCookieOptions(authConfig().secureCookies, 0));

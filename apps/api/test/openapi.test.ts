@@ -30,7 +30,7 @@ describe('OpenAPI 3.1', () => {
     expect(spec.openapi).toBe('3.1.0');
     expect(spec.components.securitySchemes.bearerAuth).toMatchObject({ type: 'http', scheme: 'bearer' });
     const paths = Object.entries(spec.paths);
-    expect(paths).toHaveLength(12);
+    expect(paths).toHaveLength(14);
     for (const [path, item] of paths) {
       expect(Object.keys(item), path).toEqual(['get']);
       expect(item.get?.security, path).toEqual([{ bearerAuth: [] }]);

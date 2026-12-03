@@ -1,0 +1,16 @@
+# Written by deploy/shared/up.sh, removed by rollback.sh (docs/deploy-shared.md). Puts the
+# MPDASH-FW rules in place before Docker starts mpdash's containers: br-mpd* bridges cannot open
+# connections to services of this host.
+[Unit]
+Description=mpdash: block mpdash's Docker bridges (br-mpd*) from host services
+After=local-fs.target netfilter-persistent.service ufw.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=30
+ExecStart=/srv/mpdash/src/deploy/shared/mpdash-fw.sh apply
+
+[Install]
+WantedBy=multi-user.target

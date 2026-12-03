@@ -15,7 +15,7 @@ describe('schedule (Moscow time)', () => {
   it('hourly at :05 MSK', () => {
     expect(jobsAt('2026-11-27T09:05:00Z')).toEqual([
       'wb.orders:hourly', 'wb.sales:hourly', 'wb.order_feed:hourly', 'wb.stocks:hourly', 'wb.ads:hourly',
-      'ozon.postings_fbo:hourly', 'ozon.postings_fbs:hourly', 'ozon.stocks:hourly', 'ozon_perf.ads:hourly', 'mart.recompute:hourly',
+      'ozon.postings_fbo:hourly', 'ozon.postings_fbs:hourly', 'ozon.stocks:hourly', 'ozon.stocks_fbs:hourly', 'ozon_perf.ads:hourly', 'mart.recompute:hourly',
     ]);
     expect(jobsAt('2026-11-27T09:06:00Z')).toEqual([]);
   });
@@ -27,7 +27,8 @@ describe('schedule (Moscow time)', () => {
 
   it('nightly at 03:30 MSK = 00:30 UTC, not at 03:30 UTC', () => {
     const n = jobsAt('2026-11-27T00:30:00Z');
-    expect(n).toHaveLength(27);
+    expect(n).toHaveLength(28);
+    expect(n).toContain('ops.journal_cleanup:nightly');
     expect(n).toContain('wb.finance:nightly');
     // Ozon: products first (other jobs find products by sku), all data before the marts.
     expect(n.indexOf('ozon.products:nightly')).toBeLessThan(n.indexOf('ozon.postings_fbo:nightly'));
@@ -64,9 +65,9 @@ describe('schedule (Moscow time)', () => {
     s.tick(new Date('2026-11-27T09:00:00Z'));
     expect(s.pending()).toBe(0);
     s.tick(new Date('2026-11-27T09:07:00Z')); // :05 was missed
-    expect(s.pending()).toBe(10);
+    expect(s.pending()).toBe(11);
     s.tick(new Date('2026-11-27T09:08:00Z'));
-    expect(s.pending()).toBe(10);
+    expect(s.pending()).toBe(11);
   });
 });
 

@@ -1,6 +1,8 @@
 // Auth gate of the web app (docs/architecture.md 4.1): the Supabase session is checked on the
 // server (claims verified by the JWKS of our GoTrue through auth.getClaims()), then the e-mail
-// must be in app.allowed_user. Pure logic with injected dependencies, so the same code runs in
+// must be in app.allowed_user and the session must be of the current account of that e-mail: the
+// signing keys outlive a database (deploy/shared/leave-demo.sh), so a good signature does not prove
+// that the account still exists. Pure logic with injected dependencies, so the same code runs in
 // pages, server actions and tests.
 import { z } from 'zod';
 
@@ -11,7 +13,8 @@ export type Role = 'owner' | 'seller';
 export type Viewer =
   | { kind: 'anonymous' }
   | { kind: 'forbidden'; email: string }
-  | { kind: 'allowed'; email: string; role: Role };
+  /** userId: the verified `sub` of the session (GoTrue user id) – device keys are bound to it. */
+  | { kind: 'allowed'; email: string; role: Role; userId: string };
 
 const Audience = z.union([z.string(), z.array(z.string())]);
 
@@ -49,20 +52,45 @@ export function checkSessionClaims(claims: unknown, issuer: string, nowSec: numb
   return { ok: true, email: c.email, sub: c.sub };
 }
 
+export interface AllowedUser {
+  email: string;
+  role: Role;
+  /** GoTrue user id the row is bound to (seed-access.sh allowed-user … UUID); null – not bound. */
+  authUserId: string | null;
+}
+
 /** Allowed user by e-mail, case-insensitive (mpdash_app reads app.allowed_user, 0007). */
-export async function allowedUserByEmail(db: Db, email: string): Promise<{ email: string; role: Role } | null> {
-  const rows = await db<{ email: string; role: Role }[]>`
-    select email, role from app.allowed_user where lower(email) = lower(${email}) limit 1`;
+export async function allowedUserByEmail(db: Db, email: string): Promise<AllowedUser | null> {
+  const rows = await db<{ email: string; role: Role; auth_user_id: string | null }[]>`
+    select email, role, auth_user_id from app.allowed_user where lower(email) = lower(${email}) limit 1`;
   const r = rows[0];
-  return r ? { email: r.email, role: r.role } : null;
+  return r ? { email: r.email, role: r.role, authUserId: r.auth_user_id } : null;
+}
+
+/** An account as GoTrue has it now. */
+export interface Account {
+  id: string;
+  email: string;
 }
 
 export interface ViewerDeps {
   /** Verified claims of the current session or null (no session, bad signature, expired). */
   getClaims: () => Promise<unknown>;
-  lookup: (email: string) => Promise<{ email: string; role: Role } | null>;
+  lookup: (email: string) => Promise<AllowedUser | null>;
+  /** The account of this session, asked from GoTrue; null – it is gone or GoTrue does not answer. */
+  currentAccount: () => Promise<Account | null>;
   issuer: string;
   now: () => Date;
+}
+
+/**
+ * The session belongs to the account the row means: the bound one or, for a row without an id (older
+ * installs), the one that has this id and this e-mail in GoTrue now.
+ */
+async function isCurrentAccount(deps: ViewerDeps, u: AllowedUser, c: { email: string; sub: string }): Promise<boolean> {
+  if (u.authUserId !== null) return u.authUserId === c.sub;
+  const a = await deps.currentAccount();
+  return a !== null && a.id === c.sub && a.email.toLowerCase() === c.email.toLowerCase();
 }
 
 export async function resolveViewer(deps: ViewerDeps): Promise<Viewer> {
@@ -76,8 +104,8 @@ export async function resolveViewer(deps: ViewerDeps): Promise<Viewer> {
   const c = checkSessionClaims(claims, deps.issuer, Math.floor(deps.now().getTime() / 1000));
   if (!c.ok) return { kind: 'anonymous' };
   const u = await deps.lookup(c.email);
-  if (!u) return { kind: 'forbidden', email: c.email };
-  return { kind: 'allowed', email: u.email, role: u.role };
+  if (!u || !(await isCurrentAccount(deps, u, c))) return { kind: 'forbidden', email: c.email };
+  return { kind: 'allowed', email: u.email, role: u.role, userId: c.sub };
 }
 
 /**

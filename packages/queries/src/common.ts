@@ -3,14 +3,19 @@
 import { z } from 'zod';
 
 import type { Db } from './db.ts';
+import { FRESHNESS_SOURCES, hasMarketplace, MARKETPLACES, type MarketplaceId, ONLY_MARKETPLACE } from './marketplaces.ts';
 import type { ResolvedPeriod } from './period.ts';
 import { iso, orNull } from './util.ts';
 
 export interface Ctx {
   /** Clock of the request; tests pin it. */
   now: Date;
-  // Source of data_fresh_at. The web app passes a short-lived shared one, so a screen does not
-  // run the freshness query again for every response; without it each response asks the database.
+  /**
+   * Source of data_fresh_at. The web app passes a short-lived shared one, so a screen does not
+   * run the freshness query again for every response; without it each response asks its own db.
+   * Never pass one that takes another connection of the pool to a query inside a transaction:
+   * transactions that hold the whole pool would wait for each other for ever.
+   */
   freshAt?: () => Promise<string | null>;
 }
 
@@ -22,9 +27,20 @@ export class QueryError extends Error {
   }
 }
 
+/**
+ * The filter a query runs with: «all» of an installation with one marketplace is that one. A
+ * marketplace it does not have is refused here, in the query itself: a caller that went past
+ * the REST and MCP schemas must not read its stored data.
+ */
+export function scopeOf(filter: 'all' | MarketplaceId): 'all' | MarketplaceId {
+  if (filter === 'all') return ONLY_MARKETPLACE ?? 'all';
+  if (!hasMarketplace(filter)) throw new QueryError('invalid_params', `marketplace must be all or ${MARKETPLACES.join(' or ')}`);
+  return filter;
+}
+
 export const PeriodOut = z
   .object({
-    kind: z.enum(['day', 'today', 'week', 'month', 'custom']),
+    kind: z.enum(['week', '30d', '90d', 'day', 'today', 'month', 'custom']),
     from: z.string().meta({ description: 'First day, YYYY-MM-DD (Moscow)' }),
     to: z.string().meta({ description: 'Last day, YYYY-MM-DD (Moscow)' }),
     days: z.number().int(),
@@ -77,12 +93,15 @@ export interface Envelope<T> {
 
 /**
  * Freshness: per source the last successful run, then the oldest of them – every source is
- * at least that fresh. Columns of ops.sync_run granted to mpdash_read (0008) only.
+ * at least that fresh. With one marketplace only the data sources count (FRESHNESS_SOURCES).
+ * Columns of ops.sync_run granted to mpdash_read (0008) only.
  */
 export async function dataFreshAt(db: Db): Promise<string | null> {
   const rows = await db<{ fresh: Date | null }[]>`
     select min(last_ok) as fresh from (
-      select max(finished_at) as last_ok from ops.sync_run where status = 'ok' group by source
+      select max(finished_at) as last_ok from ops.sync_run
+      where status = 'ok' and (${FRESHNESS_SOURCES === null} or source = any(${[...(FRESHNESS_SOURCES ?? [])]}::text[]))
+      group by source
     ) s`;
   return iso(rows[0]?.fresh ?? null);
 }

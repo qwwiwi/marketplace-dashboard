@@ -4,7 +4,7 @@
 import type {} from '../../api/test/global-setup.ts';
 import type { CookieJar } from '../src/lib/supabase.ts';
 
-export { closeDb, get, NOW, OWNER, seed, seedKeys, type TestDb, testApi, testDb } from '../../api/test/helpers.ts';
+export { closeDb, get, NOW, OWNER, OWNER_ID, SELLER_ID, seed, seedKeys, type TestDb, testApi, testDb } from '../../api/test/helpers.ts';
 
 export interface SetCookie {
   name: string;

@@ -1,15 +1,17 @@
 // Wildberries jobs: one per row of the summary table, docs/apis/wildberries.md section 11.
 // Each page is written in one transaction: raw response + core upsert + cursor (architecture 3.4).
-import type { z } from 'zod';
+import { z } from 'zod';
 
-import { ensureWbProducts, readCursor, writeCursor, type Db, type Row, type UpsertSpec } from '../db/index.ts';
+import { ensureWbProducts, fillWbProductFacts, knownWbProducts, readCursor, writeCursor, type Db, type Row, type UpsertSpec } from '../db/index.ts';
 import { WorkerError } from '../errors.ts';
+import { log } from '../log.ts';
 import { fromCents, money2, negAbs, toCents } from '../money.ts';
 import type { HttpRequest, HttpResponse } from '../sources/http.ts';
 import { WB_FINANCE_START, WB_HOSTS, endpointLabel } from '../sources/wb/endpoints.ts';
 import * as S from '../sources/wb/schemas.ts';
+import { wbPhoto } from '../sources/photo.ts';
 import { addDays, mskDate, mskDateTime, parseWbTime } from '../time.ts';
-import { addRefs, chunks, inTx, splitWindow, storeRawAs, windowOf, write } from './common.ts';
+import { addRefs, chunks, inTx, markFinanceDays, splitWindow, storeRawAs, windowOf, write } from './common.ts';
 import type { JobContext, JobDef } from './types.ts';
 
 // --- helpers ----------------------------------------------------------------------------
@@ -38,15 +40,24 @@ function isNullDate(s: string | null | undefined): boolean {
 const ORDER_SPEC: UpsertSpec = {
   table: 'core.order_line',
   conflict: ['account_id', 'order_key'],
-  compare: ['product_id', 'ordered_at', 'scheme', 'warehouse', 'region', 'quantity', 'price_full', 'price_buyer',
+  compare: ['product_id', 'ordered_at', 'scheme', 'warehouse', 'region', 'quantity', 'price_full', 'price_with_disc', 'price_buyer',
     'status', 'cancelled_at', 'source_updated'],
+  // A known price is never replaced by a missing one.
+  keep: ['price_full', 'price_with_disc', 'price_buyer'],
 };
 
 const SALE_SPEC: UpsertSpec = {
   table: 'core.sale_event',
   conflict: ['account_id', 'event_key'],
   compare: ['event_type', 'product_id', 'order_key', 'event_at', 'quantity', 'amount_buyer', 'amount_payout'],
+  // A temporary finishedPrice 0 (buyerPrice) never replaces a known buyer price.
+  keep: ['amount_buyer'],
 };
+
+/** WB finishedPrice: a 0 is temporary – the buyer price is unknown (null), never 0 RUB. */
+function buyerPrice(v: string | null | undefined): string | null {
+  return toCents(v) === 0n ? null : money2(v);
+}
 
 interface StatCursor {
   lastChangeDate: string;
@@ -64,40 +75,59 @@ async function statisticsJob(ctx: JobContext, kind: 'orders' | 'sales'): Promise
   const path = kind === 'orders' ? '/api/v1/supplier/orders' : '/api/v1/supplier/sales';
 
   for (;;) {
-    const schema = kind === 'orders' ? S.wbOrders : S.wbSales;
-    const { data, res } = await fetchPage(ctx, schema, {
-      method: 'GET',
-      host: WB_HOSTS.statistics,
-      path,
-      query: { dateFrom, flag: 0 },
-    });
-    const rows = data ?? [];
-    if (rows.length === 0) break;
-    const last = rows[rows.length - 1];
-    if (!last) break;
-    const next = last.lastChangeDate;
+    // The page (up to 80 000 rows, no size parameter) is read as a stream and written in
+    // batches of STAT_BATCH rows, one transaction each (raw slice + core upsert): memory stays
+    // bounded by one batch (a whole page does not fit the worker heap). The cursor moves
+    // only after the whole page is written, so a run that dies mid-page reloads that page.
+    const page: { last: S.WbOrderRow | null } = { last: null };
+    const onBatch = async (rows: S.WbOrderRow[], raw: unknown[], res: HttpResponse): Promise<void> => {
+      const tail = rows[rows.length - 1];
+      if (tail) page.last = tail;
+      await inTx(ctx, async (tx) => {
+        const rawId = await storeRaw(ctx, tx, { ...res, json: raw });
+        const products = await ensureWbProducts(tx, ctx.accountId, rows.map((r) => r.nmId));
+        const refs = rows
+          .filter((r) => r.barcode && products.has(r.nmId))
+          .map((r) => ({ type: 'wb_barcode', value: String(r.barcode), productId: products.get(r.nmId) ?? 0 }));
+        await addRefs(tx, ctx.accountId, refs);
+        // A card the content API does not return (trash, deleted) gets its article, brand and
+        // subject from the order or sale row; a card's own values stay.
+        // Not counted: rows_upserted of these jobs is their order and sale rows.
+        await fillWbProductFacts(
+          tx,
+          ctx.accountId,
+          rows.map((r) => ({ nmId: r.nmId, offerId: r.supplierArticle, brand: r.brand, category: r.subject })),
+        );
+        if (kind === 'orders') {
+          await write(ctx, tx, ORDER_SPEC, rows.map((r) => orderRow(ctx.accountId, r, products, rawId)));
+        } else {
+          await write(ctx, tx, SALE_SPEC, (rows as S.WbSaleRow[]).map((r) => saleRow(ctx.accountId, r, products, rawId)));
+        }
+      });
+    };
+    const req: HttpRequest = { method: 'GET', host: WB_HOSTS.statistics, path, query: { dateFrom, flag: 0 }, signal: ctx.signal };
+    const n =
+      kind === 'orders'
+        ? await ctx.wb.callArray(S.wbOrderRow, req, STAT_BATCH, onBatch)
+        : await ctx.wb.callArray(S.wbSaleRow, req, STAT_BATCH, onBatch);
+    const lastRow = page.last;
+    if (n === 0 || !lastRow) break;
+    const next = lastRow.lastChangeDate;
     const advance = best === null || Date.parse(parseWbTime(next)) > Date.parse(parseWbTime(best));
-
-    await inTx(ctx, async (tx) => {
-      const rawId = await storeRaw(ctx, tx, res);
-      const products = await ensureWbProducts(tx, ctx.accountId, rows.map((r) => r.nmId));
-      const refs = rows
-        .filter((r) => r.barcode && products.has(r.nmId))
-        .map((r) => ({ type: 'wb_barcode', value: String(r.barcode), productId: products.get(r.nmId) ?? 0 }));
-      await addRefs(tx, ctx.accountId, refs);
-      if (kind === 'orders') {
-        await write(ctx, tx, ORDER_SPEC, rows.map((r) => orderRow(ctx.accountId, r, products, rawId)));
-      } else {
-        await write(ctx, tx, SALE_SPEC, (rows as S.WbSaleRow[]).map((r) => saleRow(ctx.accountId, r, products, rawId)));
-      }
-      if (advance) await writeCursor(tx, 'wb', job, ctx.accountId, { lastChangeDate: next } satisfies StatCursor);
-    });
-    if (advance) best = next;
+    if (advance) {
+      await ctx.sql.begin(async (tx) => {
+        await writeCursor(tx, 'wb', job, ctx.accountId, { lastChangeDate: next } satisfies StatCursor);
+      });
+      best = next;
+    }
     // No progress (all rows share the same lastChangeDate as the request) – stop, never loop.
     if (Date.parse(parseWbTime(next)) <= Date.parse(parseWbTime(dateFrom))) break;
     dateFrom = next;
   }
 }
+
+/** Rows of a statistics page per transaction (memory bound of wb.orders / wb.sales). */
+export const STAT_BATCH = 5000;
 
 function orderRow(accountId: number, r: S.WbOrderRow, products: Map<number, number>, rawId: number): Row {
   const cancelled = r.isCancel === true;
@@ -112,7 +142,10 @@ function orderRow(accountId: number, r: S.WbOrderRow, products: Map<number, numb
     region: r.regionName ?? null,
     quantity: 1,
     price_full: money2(r.totalPrice),
-    price_buyer: money2(r.finishedPrice),
+    // The seller price when the order feed gave no sellerPrice (price_seller, mart orders_sum);
+    // finishedPrice is what the buyer paid – stored, never a base of orders.
+    price_with_disc: money2(r.priceWithDisc),
+    price_buyer: buyerPrice(r.finishedPrice),
     status: cancelled ? 'cancelled' : 'ordered',
     cancelled_at: cancelled && !isNullDate(r.cancelDate) ? parseWbTime(String(r.cancelDate)) : null,
     source_updated: parseWbTime(r.lastChangeDate),
@@ -132,7 +165,9 @@ function saleRow(accountId: number, r: S.WbSaleRow, products: Map<number, number
     order_key: r.srid,
     event_at: parseWbTime(r.date),
     quantity: 1,
-    amount_buyer: isSale ? money2(r.priceWithDisc) : negAbs(r.priceWithDisc),
+    // Buyouts are at the buyer price, finishedPrice: what the buyer
+    // paid after SPP. The seller price (priceWithDisc) is the base of orders only.
+    amount_buyer: isSale ? buyerPrice(r.finishedPrice) : negAbs(buyerPrice(r.finishedPrice)),
     amount_payout: isSale ? money2(r.forPay) : negAbs(r.forPay),
     raw_id: rawId,
   };
@@ -140,13 +175,23 @@ function saleRow(accountId: number, r: S.WbSaleRow, products: Map<number, number
 
 // --- 3: order feed ("today"; orders with deferred payment missing in supplier/orders) ----
 
-const FEED_SPEC: UpsertSpec = { table: 'core.order_line', conflict: ['account_id', 'order_key'], compare: [] };
+// The feed owns price_seller (sellerPrice, предельная цена): it is written on insert and on
+// update; the other fields of an order known from statistics stay as they are. sellerPrice is
+// optional: a later answer without it (a cancel) keeps the known price.
+const FEED_SPEC: UpsertSpec = {
+  table: 'core.order_line',
+  conflict: ['account_id', 'order_key'],
+  compare: ['price_seller'],
+  update: ['price_seller'],
+  keep: ['price_seller'],
+};
 // A cancel seen in the real-time feed updates the status of an order already known.
 const FEED_CANCEL_SPEC: UpsertSpec = {
   table: 'core.order_line',
   conflict: ['account_id', 'order_key'],
-  compare: ['status'],
-  update: ['status', 'source_updated'],
+  compare: ['status', 'price_seller'],
+  update: ['status', 'source_updated', 'price_seller'],
+  keep: ['price_seller'],
 };
 // The documented maximum: at 1 request per minute, small pages of a 30-day window would not
 // fit into the job time limit.
@@ -181,8 +226,8 @@ async function orderFeedJob(ctx: JobContext): Promise<void> {
     await inTx(ctx, async (tx) => {
       const rawId = await storeRaw(ctx, tx, res);
       const products = await ensureWbProducts(tx, ctx.accountId, orders.map((o) => o.nmId));
-      // Insert-only: supplier/orders stays the source of the order's fields; only a cancel
-      // updates the status.
+      // supplier/orders stays the source of the order's fields; the feed updates only its
+      // seller price and a cancel.
       const feedRows: Row[] = orders.map((o) => ({
           account_id: ctx.accountId,
           marketplace: 'wb',
@@ -194,6 +239,7 @@ async function orderFeedJob(ctx: JobContext): Promise<void> {
           region: o.warehouseRegion ?? null,
           quantity: 1,
           price_full: null,
+          price_seller: money2(o.sellerPrice),
           price_buyer: null,
           status: o.status === 'cancel' ? 'cancelled' : 'ordered',
           cancelled_at: null,
@@ -211,7 +257,7 @@ async function orderFeedJob(ctx: JobContext): Promise<void> {
 
 const STOCK_SPEC: UpsertSpec = {
   table: 'core.stock_snapshot',
-  conflict: ['account_id', 'product_id', 'warehouse', 'snapshot_date'],
+  conflict: ['account_id', 'product_id', 'warehouse', 'snapshot_date', 'seller_warehouse'],
   compare: ['available', 'in_way_to_client', 'in_way_from_client'],
   update: ['available', 'in_way_to_client', 'in_way_from_client', 'snapshot_at', 'raw_id'],
 };
@@ -285,7 +331,10 @@ const FINANCE_SPEC: UpsertSpec = {
   conflict: ['account_id', 'line_key'],
   compare: ['operation_date', 'report_id', 'category', 'source_type', 'product_id', 'order_key', 'quantity', 'amount'],
 };
-const DETAIL_LIMIT = 100_000;
+// The API allows 100 000 rows, but such a page (about 70 fields a row, parsed, Zod copy, raw
+// copy, SQL parameters) would not fit the worker heap; rrdId
+// paging works with any limit, 20 000 rows keep one page well under 200 MB.
+export const DETAIL_LIMIT = 20_000;
 const RETURN_DOC = 'Возврат';
 const PROMOTION = /продвижени|реклам/i;
 
@@ -327,10 +376,11 @@ export function detailLines(r: S.WbDetailRow): Line[] {
   ];
 }
 
-async function financeJob(ctx: JobContext): Promise<void> {
-  const { from, to } = windowOf(ctx);
-  const period = ctx.params.period ?? 'daily';
-  // The report list goes to raw: the nightly check compares forPaySum with the ledger.
+type ReportPeriod = 'daily' | 'weekly';
+
+/** The report list of a window, all pages; each page goes to raw (qa.wb_finance_week reads it). */
+async function listReports(ctx: JobContext, from: string, to: string, period: ReportPeriod): Promise<S.WbReport[]> {
+  const out: S.WbReport[] = [];
   for (let offset = 0; ; offset += 1000) {
     const { data, res } = await fetchPage(ctx, S.wbReportListResponse, {
       method: 'POST',
@@ -341,13 +391,76 @@ async function financeJob(ctx: JobContext): Promise<void> {
     await inTx(ctx, async (tx) => {
       await storeRaw(ctx, tx, res);
     });
+    out.push(...(data ?? []));
     if (!data || data.length < 1000) break;
   }
-  // Weekly reports are for reconciliation only; the ledger is built from one period
-  // (daily) so the same operation is never counted twice.
-  if (period === 'weekly') return;
+  return out;
+}
+
+const ledgerCursor = z.object({ ledger: z.enum(['daily', 'weekly']) });
+
+/**
+ * Period of the reports the ledger of this cabinet is built from.
+ * One period only, so the same operation is never counted twice: a weekly report repeats the
+ * operations of the daily ones of its week. The choice is made once and kept in ops.sync_cursor
+ * ('wb', 'wb.finance'): ledger lines written before this choice existed are daily (the earlier
+ * code read only daily) -> daily; else daily when the cabinet has daily reports in the window;
+ * else weekly when it has weekly ones (a seller without daily reports had an empty ledger – every
+ * mart month showed «к перечислению 0 ₽»). No reports at all: no choice yet (null).
+ */
+async function ledgerPeriod(ctx: JobContext, listed: Partial<Record<ReportPeriod, S.WbReport[]>>, from: string, to: string): Promise<ReportPeriod | null> {
+  const saved = ledgerCursor.safeParse(await readCursor<unknown>(ctx.sql, 'wb', 'wb.finance', ctx.accountId));
+  if (saved.success) return saved.data.ledger;
+  const old = await ctx.sql<{ n: number }[]>`
+    select count(*)::int as n from (
+      select 1 from core.finance_line
+      where account_id = ${ctx.accountId} and marketplace = 'wb' and report_id is not null limit 1) x`;
+  let ledger: ReportPeriod | null = null;
+  if ((old[0]?.n ?? 0) > 0) ledger = 'daily';
+  else {
+    listed.daily ??= await listReports(ctx, from, to, 'daily');
+    // A backfill window of an old month may predate the cabinet's daily reports: weekly is
+    // chosen only when the last two weeks have no daily report either.
+    const recent = addDays(today(ctx), -13);
+    const dailyNow = listed.daily.length > 0 || (to < recent && (await listReports(ctx, recent, today(ctx), 'daily')).length > 0);
+    if (dailyNow) ledger = 'daily';
+    else {
+      listed.weekly ??= await listReports(ctx, from, to, 'weekly');
+      if (listed.weekly.length > 0) ledger = 'weekly';
+    }
+  }
+  if (ledger !== null) {
+    await writeCursor(ctx.sql, 'wb', 'wb.finance', ctx.accountId, { ledger } satisfies z.infer<typeof ledgerCursor>);
+    log('wb.finance.ledger', { job: 'wb.finance', ledger });
+  }
+  return ledger;
+}
+
+/** Days of the reports inside the window: their ledger is loaded once the detail is read to the end. */
+function reportDays(reports: readonly S.WbReport[], from: string, to: string): string[] {
+  const days = new Set<string>();
+  for (const r of reports) {
+    const a = wbDay(r.dateFrom);
+    const b = wbDay(r.dateTo);
+    for (let d = a < from ? from : a; d <= (b > to ? to : b); d = addDays(d, 1)) days.add(d);
+  }
+  return [...days];
+}
+
+async function financeJob(ctx: JobContext): Promise<void> {
+  const { from, to } = windowOf(ctx);
+  const asked: ReportPeriod = ctx.params.period ?? 'daily';
+  // The report list of the asked period goes to raw: the nightly check compares forPaySum with the ledger.
+  const listed: Partial<Record<ReportPeriod, S.WbReport[]>> = { [asked]: await listReports(ctx, from, to, asked) };
+  const period = await ledgerPeriod(ctx, listed, from, to);
+  if (period === null) return; // no report of either period in the window yet
+  // The weekly reconciliation run of a daily ledger only lists the weekly reports.
+  if (asked === 'weekly' && period === 'daily') return;
+  const reports = (listed[period] ??= await listReports(ctx, from, to, period));
+  if (reports.length === 0) return; // nothing reported yet: the days stay unknown (null in the marts)
 
   let rrdId = '0';
+  let complete = false;
   for (;;) {
     const { data, res } = await fetchPage(ctx, S.wbDetailResponse, {
       method: 'POST',
@@ -355,7 +468,10 @@ async function financeJob(ctx: JobContext): Promise<void> {
       path: '/api/finance/v1/sales-reports/detailed',
       body: { dateFrom: from, dateTo: to, limit: DETAIL_LIMIT, rrdId: Number(rrdId), period },
     });
-    if (!data || data.length === 0) break; // 204 – everything is fetched
+    if (!data || data.length === 0) {
+      complete = true; // 204 – everything is fetched
+      break;
+    }
     await inTx(ctx, async (tx) => {
       const rawId = await storeRaw(ctx, tx, res);
       const products = await ensureWbProducts(tx, ctx.accountId, data.map((r) => r.nmId ?? 0));
@@ -398,6 +514,12 @@ async function financeJob(ctx: JobContext): Promise<void> {
     const last = data[data.length - 1];
     if (!last || last.rrdId === rrdId) break;
     rrdId = last.rrdId;
+  }
+  // A walk that did not end with 204 leaves the days unknown: a partial ledger is not shown as all.
+  if (complete) {
+    await inTx(ctx, async (tx) => {
+      await markFinanceDays(tx, ctx.accountId, reportDays(reports, from, to));
+    });
   }
 }
 
@@ -484,6 +606,13 @@ async function funnelJob(ctx: JobContext): Promise<void> {
     await inTx(ctx, async (tx) => {
       const rawId = await storeRaw(ctx, tx, res);
       const products = await ensureWbProducts(tx, ctx.accountId, items.map((i) => i.product.nmId));
+      // The funnel names the card (product.title, vendorCode, brandName, subjectName; wildberries.md
+      // 7.1, deleted cards too: skipDeletedNm false) – the name of a card the content API lacks.
+      await fillWbProductFacts(
+        tx,
+        ctx.accountId,
+        items.map((i) => ({ nmId: i.product.nmId, title: i.product.title, offerId: i.product.vendorCode, brand: i.product.brandName, category: i.product.subjectName })),
+      );
       const rows: Row[] = [];
       for (const it of items) {
         const pid = products.get(it.product.nmId);
@@ -605,7 +734,12 @@ async function adsJob(ctx: JobContext): Promise<void> {
       const rows = data?.rows ?? [];
       await inTx(ctx, async (tx) => {
         const rawId = await storeRaw(ctx, tx, res);
-        const products = await ensureWbProducts(tx, ctx.accountId, rows.map((r) => r.nmId ?? 0));
+        // Only the advertised product itself (direct) may create a product: associated and
+        // multicard rows are orders of other cards (wildberries.md 8), and every such nmId became an
+        // empty «Товар N» on the cabinet's lists. Their rows still link to a
+        // product the cabinet already has.
+        const products = await ensureWbProducts(tx, ctx.accountId, rows.filter((r) => r.conversionType === 'direct').map((r) => r.nmId ?? 0));
+        for (const [nm, id] of await knownWbProducts(tx, ctx.accountId, rows.map((r) => r.nmId ?? 0))) products.set(nm, id);
         // v4 has one row per placement: summed per (campaign, day, product, conversion type).
         const agg = new Map<string, { row: Row; spend: bigint; amount: bigint | null }>();
         for (const r of rows) {
@@ -696,7 +830,7 @@ async function adCostsJob(ctx: JobContext): Promise<void> {
 const PRODUCT_SPEC: UpsertSpec = {
   table: 'core.product',
   conflict: ['account_id', 'external_id'],
-  compare: ['offer_id', 'title', 'brand', 'category'],
+  compare: ['offer_id', 'title', 'brand', 'category', 'image_url'],
   extraSet: ['updated_at = now()'],
 };
 const CARDS_LIMIT = 100;
@@ -736,6 +870,7 @@ async function cardsJob(ctx: JobContext): Promise<void> {
           title: c.title ?? null,
           brand: c.brand ?? null,
           category: c.subjectName ?? null,
+          image_url: wbPhoto(c.photos),
           raw_id: rawId,
         })),
       );

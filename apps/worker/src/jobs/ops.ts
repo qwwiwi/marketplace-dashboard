@@ -1,4 +1,5 @@
-// Service jobs: key expiry check and raw retention cleanup.
+// Service jobs: key expiry check, raw retention cleanup, API journal retention.
+import { jobEnabled } from '../../../../packages/queries/src/marketplaces.ts';
 import { WorkerError } from '../errors.ts';
 import { readKeyFile, wbKeyInfo, type WbKeyInfo } from '../keys.ts';
 import { log } from '../log.ts';
@@ -28,11 +29,14 @@ const checkKeysJob: JobDef = {
 };
 
 // Same allowlist as the delete policy mpdash_sync_delete_expired (0007): hourly snapshots only.
-const RETENTION: [source: string, endpoint: string][] = [
+const SNAPSHOTS: [source: string, endpoint: string][] = [
   ['wb', 'seller-analytics-api:/api/analytics/v1/stocks-report/wb-warehouses'],
   ['wb', 'seller-analytics-api:/api/analytics/v1/order-feed'],
   ['ozon', 'api-seller:/v1/analytics/stocks'],
+  ['ozon', 'api-seller:/v2/product/info/stocks-by-warehouse/fbs'],
 ];
+// What a marketplace this installation does not have stored stays: nothing loads it again.
+const RETENTION = SNAPSHOTS.filter(([source]) => jobEnabled(source));
 
 const rawCleanupJob: JobDef = {
   name: 'ops.raw_cleanup',
@@ -46,4 +50,22 @@ const rawCleanupJob: JobDef = {
   },
 };
 
-export const OPS_JOBS: JobDef[] = [checkKeysJob, rawCleanupJob];
+// Retention of the API journal by time (migration 0025): events and device logins
+// past 90 days, failed code attempts past a day. Batches of 10 000 until nothing is left, at
+// most 100 batches a night (a backlog is finished by the next nights).
+const journalCleanupJob: JobDef = {
+  name: 'ops.journal_cleanup',
+  source: 'ops',
+  async run(ctx) {
+    let total = 0;
+    for (let i = 0; i < 100; i += 1) {
+      const rows = await ctx.sql<{ n: number }[]>`select app.purge_api_journal(10000) as n`;
+      const n = rows[0]?.n ?? 0;
+      total += n;
+      if (n === 0) break;
+    }
+    ctx.counters.rowsUpserted = total;
+  },
+};
+
+export const OPS_JOBS: JobDef[] = [checkKeysJob, rawCleanupJob, journalCleanupJob];

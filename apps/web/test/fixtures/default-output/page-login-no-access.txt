@@ -1,0 +1,15 @@
+{
+ "title": "Вход"
+}
+[href="/brand/icon-112.png"]
+[alt=""]
+<brand name>
+<brand description>
+Вход
+Учётная запись stranger@test.invalid не имеет доступа к кабинету. Войдите под другой почтой.
+[action="javascript:throw new Error(&#x27;React form unexpectedly submitted.&#x27;)"]
+[value="/"]
+Почта
+Пароль
+Войти
+Регистрация закрыта. Доступ выдаёт владелец.

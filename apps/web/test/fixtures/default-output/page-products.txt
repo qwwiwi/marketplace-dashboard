@@ -1,0 +1,193 @@
+{
+ "title": "Товары"
+}
+Товары
+[title="Период (дни по МСК): 28.10.2026 – 26.11.2026. Сравнение с 28.09.2026 – 27.10.2026. Суммы заказов – по предельной цене, выкупы – по цене покупателя."]
+[href="/products?compare=false"]
+Сравнение
+[aria-label="Период"]
+[href="/products?period=week"]
+Неделя
+[href="/products"]
+30 дней
+[href="/products?period=90d"]
+90 дней
+Даты
+[action="/products"]
+Все
+[aria-label="Маркетплейс"]
+[value="all"]
+Все
+[value="wb"]
+WB
+[value="ozon"]
+Ozon
+[aria-label="Поиск" placeholder="Название, артикул или ID"]
+Найти
+[aria-label="Сортировка: Заказы, ₽, по убыванию"]
+История данных: WB – с 13.11, Ozon – с 13.11. Раньше данных нет, суммы за период неполные.
+Без сравнения: прошлый период начинается раньше данных (WB – история с 13.11, Ozon – история с 13.11).
+Начисления Ozon загружены с 13.11 по 27.11. За другие дни периода выкупы неизвестны (это не ноль), поэтому сумма не показана.
+[aria-label="Товары"]
+[href="/products?sort=title&amp;order=asc"]
+Товар
+[href="/products?sort=orders_sum&amp;order=asc"]
+Заказы, ₽ ↓
+[href="/products?sort=orders_qty&amp;order=desc"]
+Заказы, шт
+[href="/products?sort=buyouts_sum&amp;order=desc"]
+Выкупы, ₽
+[href="/products?sort=buyouts_qty&amp;order=desc"]
+Выкупы, шт
+[href="/products?sort=buyout_rate&amp;order=desc"]
+Выкуп
+[href="/products?sort=ad_spend&amp;order=desc"]
+Реклама
+[href="/products?sort=drr&amp;order=desc"]
+ДРР
+[href="/products?sort=commission&amp;order=desc"]
+Комиссия
+[href="/products?sort=logistics&amp;order=desc"]
+Логистика
+[href="/products?sort=payout&amp;order=desc"]
+К перечислению
+[href="/products?sort=cogs&amp;order=desc"]
+Себестоимость
+[href="/products?sort=margin&amp;order=desc"]
+Маржа
+[href="/products?sort=margin_pct&amp;order=desc"]
+Маржа, %
+[href="/products?sort=stock_available&amp;order=desc"]
+Остаток
+[href="/products?sort=days_of_stock&amp;order=desc"]
+Дней до нуля
+Заказы, изм.
+[href="/products/3"]
+Кружка белая
+Ozon
+· без связки
+[aria-label="Скопировать: артикул MUG-1"]
+артикул MUG-1
+[aria-label="Скопировать: ID 3003"]
+ID 3003
+[data-label="Заказы, ₽"]
+21 000 ₽
+[data-label="Заказы, шт"]
+42
+[data-label="Выкупы, ₽"]
+–
+неполные данные
+[data-label="Выкупы, шт"]
+–
+неполные данные
+[data-label="Выкуп"]
+–
+неполные данные
+[data-label="Реклама"]
+2 100 ₽
+[data-label="ДРР"]
+10,0 %
+[data-label="Комиссия"]
+неполные данные
+[data-label="Логистика"]
+неполные данные
+[data-label="К перечислению"]
+неполные данные
+[data-label="Себестоимость"]
+–
+неполные данные
+[data-label="Маржа"]
+неполные данные
+[data-label="Маржа, %"]
+неполные данные
+[data-label="Остаток"]
+100
+[data-label="Дней до нуля"]
+33
+[data-label="Заказы, изм."]
+–
+[href="/products/1"]
+Кружка белая
+WB
+· без связки
+[aria-label="Скопировать: артикул MUG-1"]
+артикул MUG-1
+[aria-label="Скопировать: ID 1001"]
+ID 1001
+[href="https://www.wildberries.ru/catalog/1001/detail.aspx"]
+Открыть на WB
+[data-label="Заказы, ₽"]
+14 000 ₽
+[data-label="Заказы, шт"]
+28
+[data-label="Выкупы, ₽"]
+7 000 ₽
+[data-label="Выкупы, шт"]
+14
+[data-label="Выкуп"]
+50,0 %
+[data-label="Реклама"]
+1 400 ₽
+[data-label="ДРР"]
+10,0 %
+[data-label="Комиссия"]
+неполные данные
+[data-label="Логистика"]
+неполные данные
+[data-label="К перечислению"]
+неполные данные
+[data-label="Себестоимость"]
+2 800 ₽
+[data-label="Маржа"]
+неполные данные
+[data-label="Маржа, %"]
+неполные данные
+[data-label="Остаток"]
+5
+[data-label="Дней до нуля"]
+3
+[data-label="Заказы, изм."]
+–
+[href="/products/2"]
+Ложка
+WB
+· без связки
+[aria-label="Скопировать: артикул SPOON-1"]
+артикул SPOON-1
+[aria-label="Скопировать: ID 1002"]
+ID 1002
+[href="https://www.wildberries.ru/catalog/1002/detail.aspx"]
+Открыть на WB
+[data-label="Заказы, ₽"]
+2 100 ₽
+[data-label="Заказы, шт"]
+7
+[data-label="Выкупы, ₽"]
+2 100 ₽
+[data-label="Выкупы, шт"]
+7
+[data-label="Выкуп"]
+100,0 %
+[data-label="Реклама"]
+0 ₽
+[data-label="ДРР"]
+0,0 %
+[data-label="Комиссия"]
+неполные данные
+[data-label="Логистика"]
+неполные данные
+[data-label="К перечислению"]
+неполные данные
+[data-label="Себестоимость"]
+–
+[data-label="Маржа"]
+неполные данные
+[data-label="Маржа, %"]
+неполные данные
+[data-label="Остаток"]
+0
+[data-label="Дней до нуля"]
+0
+[data-label="Заказы, изм."]
+–
+Показано 3 из 3

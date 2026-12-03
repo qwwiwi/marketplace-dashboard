@@ -4,30 +4,31 @@
 import { z } from 'zod';
 
 import raw from '../../../brand.json' with { type: 'json' };
+import { marketplaceNames } from './marketplaces.ts';
 
 /** apps/web/public/brand/icon-<size>.png, made from `logo` by `node scripts/brand.ts icons`. */
 export const ICON_SIZES = [16, 32, 64, 112, 180, 192, 512] as const;
 
 /** One line of visible text: no line breaks, not only spaces. */
 const line = (max: number) => z.string().max(max).regex(/^[^\s\p{C}]([^\r\n\t]*[^\s\p{C}])?$/u, 'one line of text without spaces at the ends');
-/** A bot text; {name} is the only placeholder. */
-const botText = (max: number) => z.string().max(max).regex(/^(?=\s*\S)([^{}]|\{name\})+$/, 'text; the only placeholder is {name}, no other { }');
+/** A bot text; {name} and {marketplaces} are the only placeholders. */
+const botText = (max: number) => z.string().max(max).regex(/^(?=\s*\S)([^{}]|\{name\}|\{marketplaces\})+$/, 'text; the only placeholders are {name} and {marketplaces}, no other { }');
 const Color = z.string().regex(/^#[0-9a-fA-F]{6}$/, 'a colour like #1f3a5f');
 
 const BrandSchema = z.strictObject({
   $schema: z.string().optional(),
   name: line(40).describe('Name in the header, on the login page and in the bot'),
   shortName: line(20).describe('Name under the icon on the phone screen, best up to 12 characters'),
-  description: line(120).describe('One line under the name'),
+  description: line(120).describe('One line under the name; {marketplaces} becomes the marketplaces of the installation'),
   logo: z
     .string()
     .regex(/^brand\/[A-Za-z0-9_-]+\.(svg|png|jpg)$/, 'a file like brand/logo.svg or brand/logo.png')
     .describe('Square source image; run `node scripts/brand.ts icons` after a change'),
   colors: z.strictObject({
     background: Color.describe('Page background, light'),
-    accent: Color.describe('Buttons and the active tab; the text on them is white, so take a dark colour'),
-    chart1: Color.describe('First line of the charts'),
-    chart2: Color.describe('Second line of the charts'),
+    accent: Color.describe('Buttons of the light theme; the text on them is white, so take a dark colour'),
+    chart1: Color.describe('First line of the charts in the light theme'),
+    chart2: Color.describe('Second line of the charts in the light theme'),
   }),
   bot: z.strictObject({
     greeting: botText(1000),
@@ -70,8 +71,8 @@ function contrast(a: string, b: string): number {
 
 /** Readable text needs 4.5. */
 const MIN_CONTRAST = 4.5;
-/** --text-2 of globals.css: the grey text on the page background. */
-const GREY_TEXT = '#5c5c5c';
+/** --mut of globals.css: the grey text on the page background. */
+const GREY_TEXT = '#55555a';
 
 const Checked = BrandSchema.superRefine((b, ctx) => {
   if (contrast(b.colors.accent, '#ffffff') < MIN_CONTRAST) {
@@ -85,16 +86,17 @@ const Checked = BrandSchema.superRefine((b, ctx) => {
   }
 });
 
-/** Checks a brand file and puts the name into the bot texts. One line per problem, with the field. */
+/** Checks a brand file and fills {name} and {marketplaces} in its texts. One line per problem, with the field. */
 export function parseBrand(value: unknown): Brand {
   const parsed = Checked.safeParse(value);
   if (!parsed.success) {
     throw new Error(`brand.json: ${parsed.error.issues.map((i) => `${i.path.join('.') || 'file'}: ${i.message}`).join('; ')}`);
   }
   const { $schema: _schema, ...brand } = parsed.data;
+  const marketplaces = (text: string): string => text.replaceAll('{marketplaces}', marketplaceNames(' и '));
   const bot = { ...brand.bot };
-  for (const key of Object.keys(bot) as (keyof BotTexts)[]) bot[key] = bot[key].replaceAll('{name}', () => brand.name);
-  return { ...brand, bot };
+  for (const key of Object.keys(bot) as (keyof BotTexts)[]) bot[key] = marketplaces(bot[key]).replaceAll('{name}', () => brand.name);
+  return { ...brand, description: marketplaces(brand.description), bot };
 }
 
 /** brand.schema.json: hints in the editor. The rules above stay the real check. */

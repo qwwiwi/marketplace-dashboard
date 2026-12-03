@@ -120,6 +120,19 @@ check "web root -> web"                "$app" GET  /                            
 check "web page -> web"                "$app" GET  /products                                 200 web
 check "consent page -> web"            "$app" GET  "/oauth/consent?authorization_id=x"       200 web
 check "other well-known -> web"        "$app" GET  /.well-known/openid-configuration         200 web
+form=application/x-www-form-urlencoded
+check "device code POST -> web"        "$app" POST /oauth/device/code                        200 web "$form" "client_id=mpdash-cli"
+check "device code GET refused"        "$app" GET  /oauth/device/code                        405
+check "token PUT refused"              "$app" PUT  /oauth/token                              405
+check "revoke POST -> web"             "$app" POST /oauth/revoke                             200 web "$form" "token=x"
+b4096="$(head -c 4096 /dev/zero | tr '\0' 'a')"
+b4097="$(head -c 4097 /dev/zero | tr '\0' 'a')"
+b20k="$(head -c 20000 /dev/zero | tr '\0' 'a')"
+check "device code body = 4096 B -> web" "$app" POST /oauth/device/code                      200 web "$form" "$b4096"
+check "device code body 4097 B refused" "$app" POST /oauth/device/code                       413 "" "$form" "$b4097"
+check "token body 20 KB refused"       "$app" POST /oauth/token                              413 "" "$form" "$b20k"
+check "chunked body 20 KB refused"     "$app" POST /oauth/token                              413 "" "$form" "$b20k" "Transfer-Encoding: chunked"
+check "device page GET -> web"         "$app" GET  "/device?code=123456"                     200 web
 check "XFF: one client IP, host set"   "$app" GET  /auth/v1/hdr                              200 "127.0.0.1|mpdash.example.com|" "" "" "X-Forwarded-For: 198.51.100.66"
 check "client X-Mpdash-Edge replaced"    "$app" GET  /api/v1/summary                           200 api "" "" "X-Mpdash-Edge: forged"
 check "edge secret to web"             "$app" GET  /                                         200 web "" "" "X-Mpdash-Edge: forged"

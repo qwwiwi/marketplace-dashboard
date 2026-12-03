@@ -45,7 +45,7 @@ afterAll(async () => {
 
 const ctx = { now: NOW };
 const EXPECTED = [
-  'get_summary', 'get_daily_series', 'list_products', 'get_product', 'list_ad_campaigns', 'get_ad_campaign', 'get_stocks',
+  'get_summary', 'get_daily_series', 'list_products', 'get_product', 'get_ads_overview', 'list_ad_campaigns', 'get_ad_campaign', 'get_stocks',
   'get_finance_breakdown', 'list_reviews', 'get_sync_status', 'get_metric_definitions', 'search', 'fetch',
 ];
 
@@ -74,7 +74,32 @@ describe.skipIf(inject('pg').skip)('tools/list', () => {
     const product = tools.find((t) => t.name === 'get_product');
     expect(product?.inputSchema.required).toEqual(['product_id']);
     // tools/list stays small for the client's context: no output schemas are advertised.
-    expect(JSON.stringify(tools).length).toBeLessThan(20_000);
+    // 14 tools since get_ads_overview.
+    expect(JSON.stringify(tools).length).toBeLessThan(23_000);
+  });
+
+  it('orders have one base, the limit price; the buyer price only for buyouts', async () => {
+    const r = await post(app, token, { method: 'tools/list' });
+    const tools = (r.body as { result: { tools: ListedTool[] } }).result.tools;
+    const text = JSON.stringify(tools);
+    expect(text).not.toMatch(/orders_sum_buyer|drr_buyer|Обычные/);
+    expect(tools.find((t) => t.name === 'get_summary')?.description).toContain('the only base of orders');
+    const s = await data<{ data: { totals: Record<string, unknown> } }>(app, token, 'get_summary', {});
+    expect(Object.keys(s.data.totals)).not.toContain('orders_sum_buyer');
+    expect(Object.keys(s.data.totals)).not.toContain('drr_buyer');
+    const m = await data<{ data: { name: string }[] }>(app, token, 'get_metric_definitions');
+    expect(m.data.map((x) => x.name)).not.toContain('orders_sum_buyer');
+    expect(m.data.map((x) => x.name)).not.toContain('drr_buyer');
+  });
+
+  it('periods week, 30d, 90d; month stays an alias of 30d', async () => {
+    const r = await post(app, token, { method: 'tools/list' });
+    const tools = (r.body as { result: { tools: ListedTool[] } }).result.tools;
+    expect(tools.find((t) => t.name === 'get_summary')?.description).toContain('period=week (default), 30d, 90d');
+    for (const [period, days, from] of [['90d', 90, '2026-08-29'], ['30d', 30, '2026-10-28'], ['month', 30, '2026-10-28']] as const) {
+      const s = await data<{ period: { days: number; from: string; to: string } }>(app, token, 'get_summary', { period });
+      expect(s.period, period).toMatchObject({ days, from, to: '2026-11-26' });
+    }
   });
 });
 

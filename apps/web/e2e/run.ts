@@ -7,7 +7,10 @@
 //
 //   node e2e/run.ts [--out dir]       run the checks, exit 1 on a failure
 //   node e2e/run.ts --serve [--out d] start everything, log in, and keep serving: prints a URL of
-//                                     a local proxy that adds the session cookie (for a browser check)
+//                                     a local proxy that adds the session cookie (for a browser check);
+//                                     --unpriced wb|mixed: WB units without a price (seed.ts);
+//                                     --gaps: Ozon accruals of the last 14 days only, its ads and reviews not connected;
+//                                     --marketplaces ozon|wb: an installation with one marketplace
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,17 +22,24 @@ import { join, resolve } from 'node:path';
 import { type Browser, type BrowserContext, chromium, type Page } from '@playwright/test';
 import postgres from 'postgres';
 
-import { connect, getSummary, SummaryInput } from '@mpdash/queries';
+import { addDays, connect, DailyInput, getDaily, mskDate } from '@mpdash/queries';
 import { mintLoginToken } from '@mpdash/queries/login-link';
 
 import { setup, teardown } from '../../api/test/global-setup.ts';
-import { rub } from '../src/lib/format.ts';
+import { amount, type DayRow, total } from '../src/lib/summary-v3.ts';
 import { demoAuthorization, type FakeUser, startFakeGoTrue } from '../test/fake-gotrue.ts';
+import { checkDeviceLogin } from './device.ts';
+import { checkMobileUi } from './mobile-ui.ts';
+import { checkOneMarketplace } from './one-marketplace.ts';
 import { seedE2e } from './seed.ts';
+import { checkTiles } from './tiles.ts';
 
 const webDir = resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
 const serveMode = args.includes('--serve');
+const unpricedArg = args.includes('--unpriced') ? args[args.indexOf('--unpriced') + 1] : undefined;
+const unpriced = unpricedArg === 'wb' || unpricedArg === 'mixed' ? unpricedArg : null;
+const marketplaces = serveMode && args.includes('--marketplaces') ? args[args.indexOf('--marketplaces') + 1] : undefined;
 const outIdx = args.indexOf('--out');
 const outDir = resolve(outIdx >= 0 && args[outIdx + 1] ? (args[outIdx + 1] ?? '') : join(webDir, 'test-results', 'e2e'));
 mkdirSync(outDir, { recursive: true });
@@ -149,41 +159,53 @@ async function main(): Promise<void> {
   writeFileSync(botTokenFile, BOT_TOKEN, { mode: 0o600 });
   const serviceKeyFile = join(tmp, 'web-service-role.key');
   const admin = postgres({ host: db.host, port: db.port, database: 'postgres', username: 'supabase_admin', max: 1, onnotice: () => {} });
-  await seedE2e(admin, [{ email: OWNER.email, role: 'owner' }]);
+  // --serve is browsed by other tools (ui-check): without card photos they call no marketplace CDN.
+  await seedE2e(admin, [{ email: OWNER.email, role: 'owner', authUserId: OWNER.id }], { photos: !serveMode, unpriced: serveMode ? unpriced : null, gaps: serveMode && args.includes('--gaps') });
   await admin`update app.allowed_user set telegram_id = ${OWNER_TG}, auth_user_id = ${OWNER.id} where email = ${OWNER.email}`;
 
   const gt = await startFakeGoTrue({ users: [OWNER, STRANGER] });
   writeFileSync(serviceKeyFile, gt.serviceKey, { mode: 0o600 });
-  const port = await freePort();
-  const base = `http://127.0.0.1:${port}`;
   const server = prepareStandalone();
-  const child: ChildProcess = spawn(process.execPath, [server], {
-    env: {
-      PATH: process.env.PATH ?? '',
-      NODE_ENV: 'production',
-      NEXT_TELEMETRY_DISABLED: '1',
-      HOSTNAME: '127.0.0.1',
-      PORT: String(port),
-      MPDASH_SUPABASE_URL: gt.url,
-      MPDASH_SUPABASE_ANON_KEY: gt.anonKey,
-      MPDASH_AUTH_ISSUER: gt.issuer,
-      MPDASH_WEB_INSECURE_HTTP: '1',
-      MPDASH_DB_HOST: db.host,
-      MPDASH_DB_PORT: String(db.port),
-      MPDASH_DB_PASSWORD_FILE: pwFile,
-      MPDASH_TELEGRAM_BOT_TOKEN_FILE: botTokenFile,
-      MPDASH_SUPABASE_SERVICE_KEY_FILE: serviceKeyFile,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
   const serverLog: string[] = [];
-  child.stdout?.on('data', (b: Buffer) => serverLog.push(b.toString()));
-  child.stderr?.on('data', (b: Buffer) => serverLog.push(b.toString()));
+  const children: ChildProcess[] = [];
+  /** The web app as deployed; `setting` – MPDASH_MARKETPLACES, undefined: the default. */
+  const start = async (setting: string | undefined): Promise<{ child: ChildProcess; base: string }> => {
+    const port = await freePort();
+    const base = `http://127.0.0.1:${port}`;
+    const child = spawn(process.execPath, [server], {
+      env: {
+        PATH: process.env.PATH ?? '',
+        NODE_ENV: 'production',
+        NEXT_TELEMETRY_DISABLED: '1',
+        HOSTNAME: '127.0.0.1',
+        PORT: String(port),
+        ...(setting === undefined ? {} : { MPDASH_MARKETPLACES: setting }),
+        MPDASH_SUPABASE_URL: gt.url,
+        MPDASH_SUPABASE_ANON_KEY: gt.anonKey,
+        MPDASH_AUTH_ISSUER: gt.issuer,
+        MPDASH_WEB_INSECURE_HTTP: '1',
+        MPDASH_DB_HOST: db.host,
+        MPDASH_DB_PORT: String(db.port),
+        MPDASH_DB_PASSWORD_FILE: pwFile,
+        MPDASH_TELEGRAM_BOT_TOKEN_FILE: botTokenFile,
+        MPDASH_SUPABASE_SERVICE_KEY_FILE: serviceKeyFile,
+        // verification_uri of the device login points at this server.
+        MPDASH_PUBLIC_URL: base,
+        MPDASH_MCP_PUBLIC_URL: 'https://mpdash-mcp.example.com/mcp',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.push(child);
+    child.stdout.on('data', (b: Buffer) => serverLog.push(b.toString()));
+    child.stderr.on('data', (b: Buffer) => serverLog.push(b.toString()));
+    return { child, base };
+  };
+  const { base } = await start(marketplaces);
 
   let browser: Browser | null = null;
   const cleanup = async () => {
     await browser?.close().catch(() => {});
-    child.kill('SIGTERM');
+    for (const c of children) c.kill('SIGTERM');
     await gt.close().catch(() => {});
     await admin.end().catch(() => {});
     await teardown();
@@ -208,11 +230,26 @@ async function main(): Promise<void> {
     const anon = await fetch(`${base}/`, { redirect: 'manual' });
     check(anon.status === 303 && (anon.headers.get('location') ?? '').endsWith('/login'), 'anonymous / redirects to /login');
 
-    const expected = await getSummary(
-      connect({ host: db.host, port: db.port, database: 'postgres', user: 'mpdash_app', password: db.appPassword, max: 1 }),
-      SummaryInput.parse({}),
-      { now: new Date() },
-    );
+    // The v3 summary: 31 full days ending yesterday of both marketplaces (lib/data.ts
+    // loadSummaryDays), the window of every screen.
+    const appDb = connect({ host: db.host, port: db.port, database: 'postgres', user: 'mpdash_app', password: db.appPassword, max: 1 });
+    const to = addDays(mskDate(new Date()), -1);
+    const from = addDays(to, -30);
+    const marketDays = async (marketplace: 'wb' | 'ozon'): Promise<DayRow[]> => {
+      const input = DailyInput.parse({ period: 'custom', from, to, compare: false, marketplace, metrics: 'orders_qty,orders_sum,buyouts_sum,ad_spend' });
+      const r = await getDaily(appDb, input, { now: new Date() });
+      return r.data.series.map((x) => ({
+        orders: x.values.orders_qty ?? null,
+        orders_rub: x.values.orders_sum ?? null,
+        buyouts_rub: x.values.buyouts_sum ?? null,
+        ads_rub: x.values.ad_spend ?? null,
+      }));
+    };
+    const [wbDays, ozonDays] = await Promise.all([marketDays('wb'), marketDays('ozon')]);
+    await appDb.end();
+    const dayList: string[] = [];
+    for (let d = from; d <= to; d = addDays(d, 1)) dayList.push(d);
+    const expectedRevenue = amount(total({ data: { days: dayList, wb: wbDays, ozon: ozonDays }, period: 30, market: '' }, 'orders_rub'), '₽');
 
     for (const vp of [
       { name: '390', width: 390, height: 844, mobile: true },
@@ -238,21 +275,83 @@ async function main(): Promise<void> {
       const session = cookies.find((c) => c.name === COOKIE || c.name.startsWith(`${COOKIE}.`));
       check(session !== undefined && session.httpOnly && session.sameSite === 'Lax' && session.path === '/', `[${vp.name}] session cookie HttpOnly, SameSite=Lax, path / (Secure is off only in this http test)`);
 
-      // 2. Summary: the orders tile equals @mpdash/queries getSummary for the same (default) period.
+      // 2. Summary v3: «Выручка в заказах» for 30 days = getDaily of WB + Ozon; charts drawn by the
+      // vendored ECharts under the strict CSP; the bottom tab bar only on the phone width.
       await page.getByRole('heading', { name: 'Сводка' }).waitFor();
-      const tile = page.locator('.tile', { hasText: 'Заказы, ₽' }).first().locator('.tile-value');
-      const shown = (await tile.textContent()) ?? '';
-      check(shown === rub(expected.data.totals.orders_sum), `[${vp.name}] summary «Заказы, ₽» ${JSON.stringify(shown)} = getSummary ${JSON.stringify(rub(expected.data.totals.orders_sum))}`);
-      await page.screenshot({ path: join(outDir, `summary-${vp.name}.png`), fullPage: true });
+      const revenue = (await page.locator('[data-metric="orders_rub"] .value').textContent()) ?? '';
+      check(revenue === expectedRevenue, `[${vp.name}] summary «Выручка в заказах» ${JSON.stringify(revenue)} = getDaily ${JSON.stringify(expectedRevenue)}`);
+      await page.locator('[data-plot="0"] canvas').first().waitFor({ timeout: 15_000 });
+      check((await page.locator('[data-plot] canvas').count()) >= 4, `[${vp.name}] four ECharts plots drawn (self-hosted file, CSP nonce)`);
+      const tabbar = await page.locator('.prk-tabbar').isVisible();
+      check(tabbar === vp.mobile, `[${vp.name}] bottom tab bar ${vp.mobile ? 'shown' : 'hidden'} in a browser`);
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: join(outDir, `summary-${vp.name}.png`), fullPage: !vp.mobile });
+      // Day detail: a click on the revenue chart opens the tooltip with Всего and Прирост к вчера.
+      const plot = page.locator('[data-plot="0"]');
+      const box = await plot.boundingBox();
+      if (box) await page.mouse.click(box.x + box.width * 0.6, box.y + box.height * 0.4);
+      await page.locator('.chart-tip', { hasText: 'Прирост к вчера' }).first().waitFor({ timeout: 5_000 });
+      check(true, `[${vp.name}] a click on the chart shows the day detail`);
+      await page.screenshot({ path: join(outDir, `summary-tooltip-${vp.name}.png`) });
+      // «?» explains a metric.
+      const drrHint = page.locator('[data-metric="drr"] .hint');
+      // The button may lie under the floating menu: click() would scroll it out from there, and the
+      // scroll event a frame later closes the window. Scroll first, as a finger does.
+      await drrHint.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      await page.waitForTimeout(200);
+      await drrHint.click();
+      check(await page.locator('.hint-pop').isVisible(), `[${vp.name}] «?» of ДРР shows how it is calculated`);
+      await page.keyboard.press('Escape');
+      // Theme: the switch turns the page dark and remembers it.
+      await page.getByRole('button', { name: 'Тёмная тема' }).click();
+      await page.waitForFunction(() => document.documentElement.classList.contains('dark'));
+      await page.waitForTimeout(700);
+      await page.screenshot({ path: join(outDir, `summary-dark-${vp.name}.png`), fullPage: !vp.mobile });
+      await page.reload();
+      check(await page.evaluate(() => document.documentElement.classList.contains('dark')), `[${vp.name}] dark theme remembered after reload`);
+      await page.getByRole('button', { name: 'Светлая тема' }).click();
+      await page.waitForFunction(() => !document.documentElement.classList.contains('dark'));
+      // Mini App mode (html.tg-mini-app, set when Telegram's script finds the app): the tab bar
+      // at any width, no side menu.
+      await page.evaluate(() => document.documentElement.classList.add('tg-mini-app'));
+      check(await page.locator('.prk-tabbar').isVisible(), `[${vp.name}] Mini App mode shows the bottom tab bar`);
+      check(!(await page.locator('.shell-aside').isVisible()), `[${vp.name}] Mini App mode hides the side menu`);
+      await page.screenshot({ path: join(outDir, `summary-miniapp-${vp.name}.png`) });
+      await page.reload();
+
+      // Links saved from the first published version: its period and marketplace are the chosen ones;
+      // «Сводка» in the menu on top of it is the default view again.
+      const pressed = async (): Promise<string> => (await page.locator('.v3-summary .toolbar [aria-pressed="true"]').allTextContents()).join(', ');
+      const dayWb = amount(total({ data: { days: dayList, wb: wbDays, ozon: ozonDays }, period: 1, market: 'wb' }, 'orders_rub'), '₽');
+      await page.goto(`${base}/?period=day&marketplace=wb`);
+      await page.locator('[data-plot="0"] canvas').first().waitFor({ timeout: 15_000 });
+      const dayShown = (await page.locator('[data-metric="orders_rub"] .value').textContent()) ?? '';
+      check((await pressed()) === 'Вчера, WB' && dayShown === dayWb, `[${vp.name}] old link period=day&marketplace=wb: «${await pressed()}», ${JSON.stringify(dayShown)} = getDaily ${JSON.stringify(dayWb)}`);
+      await page.screenshot({ path: join(outDir, `summary-old-link-${vp.name}.png`) });
+      await page.getByRole('link', { name: 'Сводка' }).first().click();
+      await page.waitForURL(`${base}/`);
+      await page.locator('.v3-summary .toolbar [aria-pressed="true"]', { hasText: '30 дней' }).waitFor({ timeout: 5_000 }).catch(() => {});
+      check((await pressed()) === '30 дней, Все', `[${vp.name}] «Сводка» in the menu after an old link: «${await pressed()}»`);
 
       // 3. Product card through the products table.
       await page.getByRole('link', { name: 'Товары' }).click();
       await page.getByRole('heading', { name: 'Товары' }).waitFor();
-      await page.locator('table tbody tr', { hasText: 'WB · MUG-1' }).locator('a').first().click();
+      await page.locator('table tbody tr', { hasText: 'MUG-1' }).filter({ has: page.locator('.mp.wb') }).locator('a').first().click();
       await page.getByRole('heading', { name: 'Воронка' }).waitFor();
       check(/\/products\/\d+/.test(page.url()), `[${vp.name}] product card opened (${new URL(page.url()).pathname})`);
       check((await page.locator('.review').filter({ hasText: '<script>' }).count()) === 1, `[${vp.name}] review text with <script> is shown as text`);
       if (vp.name === '1440') await page.screenshot({ path: join(outDir, `product-${vp.name}.png`), fullPage: true });
+      // The margin tile names the missing financial report; the seed has reports up to yesterday.
+      const card = new URL(page.url()).pathname;
+      const today = mskDate(new Date());
+      for (const [query, note] of [
+        ['period=90d', 'Финансовый отчёт есть не за все дни: маржу не посчитать'],
+        [`period=custom&from=${today}&to=${today}`, 'Нет финансового отчёта: маржу не посчитать'],
+      ] as const) {
+        await page.goto(`${base}${card}?${query}`);
+        await page.getByRole('heading', { name: 'Воронка' }).waitFor();
+        check(await page.locator('main').getByText(note).first().isVisible(), `[${vp.name}] margin tile, ${query.slice(0, 13)}: «${note}»`);
+      }
       const missing = await page.goto(`${base}/no-such-page`);
       await page.getByRole('heading', { name: 'Страница не найдена' }).waitFor();
       check(missing?.status() === 404, `[${vp.name}] unknown page is a 404 with its own page (rendered per request, nonce applies)`);
@@ -287,6 +386,16 @@ async function main(): Promise<void> {
       await page2.goto(`${base}/`);
       await page2.getByRole('heading', { name: 'Нет доступа' }).waitFor();
       check(true, `[${vp.name}] not allowed user gets «Нет доступа» in the cabinet`);
+
+      // 6. Device login of the CLI and agents (RFC 8628): /device, «Подключения и API».
+      await checkDeviceLogin(ctx, base, vp.name, check, outDir, {
+        expireCode: async (code) => {
+          await admin`update app.device_auth set created_at = now() - interval '11 minutes', expires_at = now() - interval '1 minute' where user_code = ${code} and status = 'pending'`;
+        },
+        forgetWrongCodes: async () => {
+          await admin`delete from app.device_attempt`;
+        },
+      });
 
       check(cspErrors.length === 0, `[${vp.name}] no CSP violations in the console${cspErrors.length ? `: ${cspErrors[0]}` : ''}`);
       await ctx.close();
@@ -354,6 +463,69 @@ async function main(): Promise<void> {
     }
 
     check(approvals.length === 2 && approvals.every((e) => e === OWNER.email), 'GoTrue saw approvals only from the allowed user');
+    // The phone cabinet: menu, lists, filters, way back, text, photos, taps (e2e/mobile-ui.ts).
+    await checkMobileUi(
+      browser,
+      base,
+      async (page) => {
+        await login(page, base, OWNER);
+        await page.waitForURL(`${base}/`);
+      },
+      check,
+      outDir,
+      async (table, during) => {
+        await admin.begin(async (tx) => {
+          await tx`lock table ${tx(table)} in access exclusive mode`;
+          await during();
+        });
+      },
+    );
+
+    await checkTiles(
+      browser,
+      base,
+      async (page) => {
+        await login(page, base, OWNER);
+        await page.waitForURL(`${base}/`);
+      },
+      check,
+    );
+
+    // MPDASH_MARKETPLACES: a broken value stops the server, `ozon` is a cabinet without Wildberries.
+    for (const value of ['', 'yandex']) {
+      const { child } = await start(value);
+      const code = await Promise.race([new Promise((r) => child.once('exit', r)), new Promise((r) => setTimeout(() => r('still running'), 15_000))]);
+      check(code === 1 && serverLog.join('').includes(`MPDASH_MARKETPLACES: ${JSON.stringify(value)} is not allowed`), `MPDASH_MARKETPLACES=${JSON.stringify(value)}: the web app stops with a message (${code})`);
+    }
+    // This instance runs over an account marked as the demo seed marks its own: it shows «Демо».
+    // Marked before the start, so the screen cache of the new server has no older answer.
+    await admin`update core.account set external_id = 'demo-seed' where marketplace = 'ozon'`;
+    const ozon = await start('ozon');
+    await waitUp(`${ozon.base}/login`);
+    const signIn = async (page: Page): Promise<void> => {
+      await login(page, ozon.base, OWNER);
+      await page.waitForURL(`${ozon.base}/`);
+    };
+    await checkOneMarketplace(browser, ozon.base, signIn, check, outDir);
+
+    // The narrowest phone: the label takes no width from the product name.
+    const narrow = await browser.newContext({ viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, locale: 'ru-RU' });
+    const small = await narrow.newPage();
+    await signIn(small);
+    await small.locator('.demo-badge').waitFor();
+    await small.screenshot({ path: join(outDir, 'demo-header-320.png'), clip: { x: 0, y: 0, width: 320, height: 56 } });
+    const header = await small.evaluate(() => {
+      const name = document.querySelector('.brand > span:not(.badge)') as HTMLElement;
+      const label = document.querySelector('.demo-badge') as HTMLElement;
+      const box = (document.querySelector('.shell-header') as HTMLElement).getBoundingClientRect();
+      const at = label.getBoundingClientRect();
+      const withLabel = name.clientWidth;
+      const inside = at.width > 0 && at.top >= box.top && at.bottom <= box.bottom && at.right <= box.right;
+      label.remove();
+      return { withLabel, without: name.clientWidth, inside };
+    });
+    check(header.withLabel >= header.without && header.inside, `[demo 320] «Демо» is inside the header and takes no width from the name (${header.withLabel}px with it, ${header.without}px without)`);
+    await narrow.close();
   } catch (e) {
     failures.push(e instanceof Error ? e.message : String(e));
     console.log(`FAIL: ${e instanceof Error ? e.message : String(e)}`);
@@ -377,8 +549,24 @@ async function main(): Promise<void> {
     await ctx.close();
     // A pending authorization for /oauth/consent?authorization_id=demo (never decided here).
     gt.authorizations.set('demo', demoAuthorization('demo', { redirect_uri: 'https://claude.ai/api/mcp/auth_callback' }));
+    // A pending device login for /device?code=… (never approved here).
+    const pending = await fetch(`${target}/oauth/device/code`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'client_id=mpdash-cli&client_name=demo%20agent',
+    });
+    const deviceCode = String(((await pending.json()) as { user_code?: string }).user_code ?? '');
     const t = new URL(target);
     const alias = (url: string): string => {
+      if (url === '/ui-device') return `/device?code=${deviceCode}`;
+      // Links of the summary saved from the first published version.
+      if (url === '/ui-old-day') return '/?period=day&marketplace=wb';
+      if (url === '/ui-old-today') return '/?period=today';
+      if (url === '/ui-old-range') return `/?period=custom&from=${addDays(mskDate(new Date()), -9)}&to=${addDays(mskDate(new Date()), -5)}`;
+      if (url === '/ui-old-year') return `/?period=custom&from=${addDays(mskDate(new Date()), -365)}&to=${mskDate(new Date())}&marketplace=ozon`;
+      if (url === '/ui-week-wb') return '/?period=week&marketplace=wb';
+      if (url === '/ui-product-week') return '/products/1?period=week';
+      if (url === '/ui-old-broken') return '/?period=nonsense';
       if (url === '/ui-consent') return '/oauth/consent?authorization_id=demo';
       if (url === '/ui-anon/login') return '/login';
       if (url === '/ui-anon/link') return `/login/link?t=${mintLoginToken(BOT_TOKEN, OWNER_TG, Math.floor(Date.now() / 1000))}`;

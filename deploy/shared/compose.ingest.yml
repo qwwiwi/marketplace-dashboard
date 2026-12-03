@@ -1,0 +1,26 @@
+# The worker of an install with MPDASH_OZON_SOURCE=ingest (docs/ozon-ingest.md): the Ozon data is
+# collected by a script on the seller's own computer and lies in a directory of this host. lib.sh
+# adds this file to compose.yml; it changes the worker only. `!override` replaces a list of
+# compose.yml instead of adding to it (docker compose 2.24 and newer; compose-plugin.sh has 2.40).
+services:
+  worker:
+    # Postgres only, no route out: nothing on this host can call Ozon.
+    networks: !override
+      - internal
+    # No marketplace key file.
+    secrets: !override
+      - db-mpdash_sync.password
+    # The group that may read the directory (up.sh takes it from the directory itself).
+    group_add:
+      - "${MPDASH_OUTBOX_GID:?}"
+    environment:
+      MPDASH_OZON_SOURCE: ingest
+      MPDASH_OZON_ACCOUNT_KEY: ${MPDASH_OZON_ACCOUNT_KEY:-ozon-main}
+      MPDASH_OUTBOX_DIR: /outbox
+    volumes:
+      - type: bind
+        source: ${MPDASH_OUTBOX_HOST_DIR:?}
+        target: /outbox
+        read_only: true
+        bind:
+          create_host_path: false

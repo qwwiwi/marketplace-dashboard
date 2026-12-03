@@ -1,0 +1,148 @@
+{
+ "title": "Товары"
+}
+Товары
+[title="Период (дни по МСК): 20.11.2026 – 26.11.2026. Сравнение с 13.11.2026 – 19.11.2026. Суммы заказов – по предельной цене, выкупы – по цене покупателя."]
+[href="/products?period=week&amp;compare=false&amp;marketplace=wb"]
+Сравнение
+[aria-label="Период"]
+[href="/products?period=week&amp;marketplace=wb"]
+Неделя
+[href="/products?marketplace=wb"]
+30 дней
+[href="/products?period=90d&amp;marketplace=wb"]
+90 дней
+Даты
+[action="/products"]
+[value="week"]
+[value="wb"]
+WB
+[aria-label="Маркетплейс"]
+[value="all"]
+Все
+[value="wb"]
+WB
+[value="ozon"]
+Ozon
+[aria-label="Поиск" placeholder="Название, артикул или ID"]
+Найти
+[aria-label="Сортировка: Заказы, ₽, по убыванию"]
+[aria-label="Товары"]
+[href="/products?period=week&amp;marketplace=wb&amp;sort=title&amp;order=asc"]
+Товар
+[href="/products?period=week&amp;marketplace=wb&amp;sort=orders_sum&amp;order=asc"]
+Заказы, ₽ ↓
+[href="/products?period=week&amp;marketplace=wb&amp;sort=orders_qty&amp;order=desc"]
+Заказы, шт
+[href="/products?period=week&amp;marketplace=wb&amp;sort=buyouts_sum&amp;order=desc"]
+Выкупы, ₽
+[href="/products?period=week&amp;marketplace=wb&amp;sort=buyouts_qty&amp;order=desc"]
+Выкупы, шт
+[href="/products?period=week&amp;marketplace=wb&amp;sort=buyout_rate&amp;order=desc"]
+Выкуп
+[href="/products?period=week&amp;marketplace=wb&amp;sort=ad_spend&amp;order=desc"]
+Реклама
+[href="/products?period=week&amp;marketplace=wb&amp;sort=drr&amp;order=desc"]
+ДРР
+[href="/products?period=week&amp;marketplace=wb&amp;sort=commission&amp;order=desc"]
+Комиссия
+[href="/products?period=week&amp;marketplace=wb&amp;sort=logistics&amp;order=desc"]
+Логистика
+[href="/products?period=week&amp;marketplace=wb&amp;sort=payout&amp;order=desc"]
+К перечислению
+[href="/products?period=week&amp;marketplace=wb&amp;sort=cogs&amp;order=desc"]
+Себестоимость
+[href="/products?period=week&amp;marketplace=wb&amp;sort=margin&amp;order=desc"]
+Маржа
+[href="/products?period=week&amp;marketplace=wb&amp;sort=margin_pct&amp;order=desc"]
+Маржа, %
+[href="/products?period=week&amp;marketplace=wb&amp;sort=stock_available&amp;order=desc"]
+Остаток
+[href="/products?period=week&amp;marketplace=wb&amp;sort=days_of_stock&amp;order=desc"]
+Дней до нуля
+Заказы, изм.
+[href="/products/1?period=week&amp;marketplace=wb"]
+Кружка белая
+WB
+· без связки
+[aria-label="Скопировать: артикул MUG-1"]
+артикул MUG-1
+[aria-label="Скопировать: ID 1001"]
+ID 1001
+[href="https://www.wildberries.ru/catalog/1001/detail.aspx"]
+Открыть на WB
+[data-label="Заказы, ₽"]
+7 000 ₽
+[data-label="Заказы, шт"]
+14
+[data-label="Выкупы, ₽"]
+3 500 ₽
+[data-label="Выкупы, шт"]
+7
+[data-label="Выкуп"]
+50,0 %
+[data-label="Реклама"]
+700 ₽
+[data-label="ДРР"]
+10,0 %
+[data-label="Комиссия"]
+350 ₽
+[data-label="Логистика"]
+210 ₽
+[data-label="К перечислению"]
+2 800 ₽
+[data-label="Себестоимость"]
+1 400 ₽
+[data-label="Маржа"]
+700 ₽
+[data-label="Маржа, %"]
+20,0 %
+[data-label="Остаток"]
+5
+[data-label="Дней до нуля"]
+3
+[data-label="Заказы, изм."]
+0,0 %
+[href="/products/2?period=week&amp;marketplace=wb"]
+Ложка
+WB
+· без связки
+[aria-label="Скопировать: артикул SPOON-1"]
+артикул SPOON-1
+[aria-label="Скопировать: ID 1002"]
+ID 1002
+[href="https://www.wildberries.ru/catalog/1002/detail.aspx"]
+Открыть на WB
+[data-label="Заказы, ₽"]
+2 100 ₽
+[data-label="Заказы, шт"]
+7
+[data-label="Выкупы, ₽"]
+2 100 ₽
+[data-label="Выкупы, шт"]
+7
+[data-label="Выкуп"]
+100,0 %
+[data-label="Реклама"]
+0 ₽
+[data-label="ДРР"]
+0,0 %
+[data-label="Комиссия"]
+140 ₽
+[data-label="Логистика"]
+70 ₽
+[data-label="К перечислению"]
+1 750 ₽
+[data-label="Себестоимость"]
+–
+[data-label="Маржа"]
+–
+[data-label="Маржа, %"]
+–
+[data-label="Остаток"]
+0
+[data-label="Дней до нуля"]
+0
+[data-label="Заказы, изм."]
+–
+Показано 2 из 2

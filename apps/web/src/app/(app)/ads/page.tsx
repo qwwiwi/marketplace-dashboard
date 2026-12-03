@@ -1,50 +1,75 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 
-import { Delta, ErrorNotice, PeriodCaption, Tile } from '@/components/metric.tsx';
+import { mskDate } from '@mpdash/queries';
+
+import { MissingAdReport } from '@/components/missing-ad-report.tsx';
+import { LoadMore } from '@/components/load-more.tsx';
+import { AdsCharts } from '@/components/ads-charts.tsx';
+import { AdsKpis } from '@/components/ads-kpis.tsx';
+import { AdsRankings } from '@/components/ads-ranking.tsx';
+import { Delta, ErrorNotice, PeriodHint } from '@/components/metric.tsx';
 import { PeriodPicker } from '@/components/period-picker.tsx';
-import { loadCampaigns } from '@/lib/data.ts';
-import { int, mpName, pct, rub, rub2 } from '@/lib/format.ts';
-import { enumParam, intParamOf, parsePeriod, periodQuery, type SearchParams } from '@/lib/params.ts';
+import { MpBadge } from '@/components/product.tsx';
+import { CHUNK, MAX_SHOWN, shownOf } from '@/lib/chunks.ts';
+import { campaignHref, campaignStatus, campaignTitle, campaignType, HAS_CARTS, historyStartNote, noChangeNote, overviewDays, overviewKpis, STATUS_RU } from '@/lib/ads-dashboard.ts';
+import { loadAdCoverage, loadAdsOverview, loadCampaigns } from '@/lib/data.ts';
+import { DASH, int, pct, rub, rub2 } from '@/lib/format.ts';
+import { enumParam, parsePeriod, periodQuery, type SearchParams } from '@/lib/params.ts';
 import { requireAllowed } from '@/lib/session.ts';
+import { missingAdReport, LIMIT_PRICE } from '@/lib/summary-v3.ts';
+import { PARTIAL, unpricedNote } from '@/lib/unpriced-note.ts';
 
 export const metadata: Metadata = { title: 'Реклама' };
 
-const PAGE = 50;
 const STATUSES = ['active', 'paused', 'finished', 'other'] as const;
-const STATUS_RU: Record<string, string> = { active: 'Идёт', paused: 'Пауза', finished: 'Завершена', other: 'Другое' };
 
 export default async function AdsPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   await requireAllowed();
   const sp = await searchParams;
   const { state, error } = parsePeriod(sp);
   const status = enumParam(sp, 'status', STATUSES);
-  const offset = intParamOf(sp, 'offset', 0, 1_000_000) ?? 0;
+  const shown = shownOf(sp);
   let res: Awaited<ReturnType<typeof loadCampaigns>>;
+  let overview: Awaited<ReturnType<typeof loadAdsOverview>>;
+  let coverage: Awaited<ReturnType<typeof loadAdCoverage>>;
   try {
-    res = await loadCampaigns(state, { status, limit: PAGE, offset });
+    [res, overview, coverage] = await Promise.all([loadCampaigns(state, { status }, shown), loadAdsOverview(state), loadAdCoverage()]);
   } catch {
     return <ErrorNotice />;
   }
-  const t = res.data.totals;
+  const dash = overview.data;
+  const unavailable = state.marketplace === 'ozon' ? coverage.ozon : state.marketplace !== 'wb' && coverage.combined;
+  const noReport = missingAdReport(unavailable && dash.total.metrics.spend === null, dash.total.history_from);
+  const noChange = noChangeNote(dash, state.compare);
+  const started = historyStartNote(dash);
   const page = res.data.page;
   const q = periodQuery(state);
   const statusHref = (s: string | undefined) => `/ads${periodQuery(state, { status: s })}`;
 
-  return (
+  const header = (
     <>
       <div className="page-head">
-        <h1>Реклама</h1>
-        <PeriodCaption env={res} />
+        <h1>
+          Реклама
+          <PeriodHint env={overview} about={`Сумма заказов кампании – заказы из рекламного отчёта ${LIMIT_PRICE} товара, ДРР кампании – от неё.`} />
+        </h1>
       </div>
-      <PeriodPicker path="/ads" state={state} extra={{ status }} />
+      <PeriodPicker range={overview.period ?? null} today={mskDate(new Date())} path="/ads" state={state} extra={{ status }} />
       {error ? <p className="notice">{error}</p> : null}
-      <div className="tiles">
-        <Tile label="Расход на рекламу" value={rub(t.ad_spend)} />
-        <Tile label="ДРР общий" value={pct(t.drr)} />
-        <Tile label="Заказы, ₽" value={rub(t.orders_sum)} />
-        <Tile label="Расход без привязки к товару" value={rub(t.ad_spend_unallocated)} />
-      </div>
+    </>
+  );
+  if (noReport) return <>{header}<MissingAdReport /></>;
+
+  return (
+    <>
+      {header}
+      {started ? <p className="small data-note">{started}</p> : null}
+      {noChange ? <p className="small data-note">{noChange}</p> : null}
+      <AdsKpis items={overviewKpis(dash)} />
+      <AdsCharts days={overviewDays(dash)} />
+      <AdsRankings data={dash} query={q} />
+      <h2>Кампании</h2>
       <div className="seg" role="group" aria-label="Статус кампании">
         <Link href={statusHref(undefined)} aria-current={status === undefined ? 'true' : undefined} prefetch={false} data-haptic="selection">
           Все
@@ -55,7 +80,8 @@ export default async function AdsPage({ searchParams }: { searchParams: Promise<
           </Link>
         ))}
       </div>
-      <div className="table-wrap">
+      {status ? <p className="small muted">Фильтр статуса – только для списка; плитки, графики и рейтинги выше – по всем кампаниям.</p> : null}
+      <div className="table-wrap" tabIndex={0} role="region" aria-label="Кампании">
         <table>
           <thead>
             <tr>
@@ -68,7 +94,7 @@ export default async function AdsPage({ searchParams }: { searchParams: Promise<
               <th>Клики</th>
               <th>CTR</th>
               <th>CPC</th>
-              <th>Корзины</th>
+              {HAS_CARTS ? <th>Корзины</th> : null}
               <th>Заказы</th>
               <th>Сумма заказов</th>
               <th>ДРР</th>
@@ -77,61 +103,57 @@ export default async function AdsPage({ searchParams }: { searchParams: Promise<
           <tbody>
             {res.data.items.length === 0 ? (
               <tr>
-                <td className="text" colSpan={13}>
+                <td className="text head" colSpan={13}>
                   Нет кампаний за период.
                 </td>
               </tr>
             ) : null}
             {res.data.items.map((k) => {
-              const prevSpend = k.previous?.spend ?? null;
+              // No change against a previous period that is not fully collected.
+              const prevSpend = dash[k.marketplace]?.previous_partial ? null : (k.previous?.spend ?? null);
+              const note = unpricedNote(k.stats.orders_unpriced_qty, k.stats.orders);
               const ch = prevSpend === null ? null : { abs: k.stats.spend - prevSpend, pct: prevSpend === 0 ? null : (k.stats.spend - prevSpend) / prevSpend };
               return (
                 <tr key={`${k.marketplace}-${k.campaign_id}`}>
-                  <td className="text">
-                    <Link href={`/ads/${k.marketplace}/${encodeURIComponent(k.campaign_id)}${q}`} prefetch={false} data-haptic="selection">
-                      {k.name ?? `Кампания ${k.campaign_id}`}
+                  <td className="text head">
+                    <Link href={campaignHref(k, q)} prefetch={false} data-haptic="selection">
+                      {campaignTitle(k.name, k.campaign_id)}
                     </Link>
                     <div className="muted small">
-                      {mpName(k.marketplace)} · {k.campaign_id}
+                      <MpBadge marketplace={k.marketplace} /> {k.campaign_id}
+                      <span className="only-cards"> · {campaignStatus(k.status)}</span>
                     </div>
                   </td>
-                  <td className="tag">{k.type ?? '–'}</td>
-                  <td className="tag">{k.status ? (STATUS_RU[k.status] ?? k.status) : '–'}</td>
-                  <td>{rub(k.stats.spend)}</td>
+                  <td data-label="Тип" className="tag rest">{campaignType(k.marketplace, k.type)}</td>
+                  <td data-label="Статус" className="tag rest">{campaignStatus(k.status)}</td>
+                  <td data-label="Расход">{rub(k.stats.spend)}</td>
                   {state.compare ? (
-                    <td>
+                    <td className="rest" data-label="Изм.">
                       <Delta change={ch} higherIsBetter={false} />
                     </td>
                   ) : null}
-                  <td>{int(k.stats.views)}</td>
-                  <td>{int(k.stats.clicks)}</td>
-                  <td>{pct(k.stats.ctr)}</td>
-                  <td>{rub2(k.stats.cpc)}</td>
-                  <td>{int(k.stats.add_to_cart)}</td>
-                  <td>{int(k.stats.orders)}</td>
-                  <td>{rub(k.stats.orders_amount)}</td>
-                  <td>{pct(k.stats.drr)}</td>
+                  <td data-label="Показы" className="rest">{int(k.stats.views)}</td>
+                  <td data-label="Клики" className="rest">{int(k.stats.clicks)}</td>
+                  <td data-label="CTR" className="rest">{pct(k.stats.ctr)}</td>
+                  <td data-label="CPC" className="rest">{rub2(k.stats.cpc)}</td>
+                  {HAS_CARTS ? <td data-label="Корзины" className="rest">{int(k.stats.add_to_cart)}</td> : null}
+                  <td data-label="Заказы">{int(k.stats.orders)}</td>
+                  <td data-label="Сумма заказов">
+                    {rub(k.stats.orders_sum)}
+                    {note ? <div className="muted small">{note}</div> : null}
+                  </td>
+                  <td data-label="ДРР">{k.stats.drr === null && note === PARTIAL ? DASH : pct(k.stats.drr)}</td>
                 </tr>
               );
             })}
           </tbody>
         </table>
       </div>
-      <div className="pager">
-        <span className="muted">
-          {page.total === 0 ? '0' : `${page.offset + 1}–${Math.min(page.offset + page.limit, page.total)}`} из {page.total}
-        </span>
-        {page.offset > 0 ? (
-          <Link className="btn secondary" prefetch={false} href={`/ads${periodQuery(state, { status, offset: String(Math.max(0, page.offset - PAGE)) })}`}>
-            Назад
-          </Link>
-        ) : null}
-        {page.offset + page.limit < page.total ? (
-          <Link className="btn secondary" prefetch={false} href={`/ads${periodQuery(state, { status, offset: String(page.offset + PAGE) })}`}>
-            Дальше
-          </Link>
-        ) : null}
-      </div>
+      <LoadMore
+        href={shown < page.total && shown < MAX_SHOWN ? `/ads${periodQuery(state, { status, show: String(shown + CHUNK) })}` : null}
+        shown={shown}
+        total={page.total}
+      />
     </>
   );
 }

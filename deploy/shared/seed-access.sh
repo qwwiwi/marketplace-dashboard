@@ -114,7 +114,7 @@ SQL
     ;;
   list)
     psql_admin -c "select email, role, auth_user_id, telegram_id from app.allowed_user order by email" \
-      -c "select client_id, name, created_at from app.mcp_client order by created_at"
+      -c "select client_id, name, created_at from app.mcp_client order by created_at" </dev/null
     ;;
   *) usage ;;
 esac

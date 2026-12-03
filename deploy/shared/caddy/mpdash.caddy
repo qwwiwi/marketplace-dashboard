@@ -135,6 +135,28 @@ mpdash.example.com {
 			header_up X-Forwarded-Host mpdash.example.com
 		}
 
+		# Device login of the CLI (docs/api/cli-login.md): /oauth/device/code,
+		# /oauth/token, /oauth/revoke take only POST with a declared body of at most 4 KB (the
+		# limit of lib/device-flow.ts) – everything else is refused here, before Next.js. Caddy
+		# 2.6.2 of the host has no rate limiter (that is a plugin): the request limits per
+		# address bucket and per /48 or /24 are the web's own (in memory, before the database)
+		# and the database's (atomic, under an advisory lock).
+		@device_oauth_method {
+			path /oauth/device/code /oauth/token /oauth/revoke
+			not method POST
+		}
+		respond @device_oauth_method 405
+		@device_oauth_big {
+			path /oauth/device/code /oauth/token /oauth/revoke
+			header_regexp Content-Length ^0*(409[7-9]|4[1-9][0-9]{2}|[5-9][0-9]{3}|[1-9][0-9]{4,})$
+		}
+		respond @device_oauth_big 413
+		# A body without Content-Length (chunked) is cut at 4 KB on the way.
+		@device_oauth path /oauth/device/code /oauth/token /oauth/revoke
+		request_body @device_oauth {
+			max_size 4KiB
+		}
+
 		# REST API (read-only, keys) and its docs.
 		@api path /api /api/*
 		reverse_proxy @api 127.0.0.1:18301 {

@@ -2,6 +2,9 @@ import type { MetadataRoute } from 'next';
 
 import { brand } from '@mpdash/queries/brand';
 
+// The description names the marketplaces of the installation, known only when the server runs.
+export const dynamic = 'force-dynamic';
+
 export default function manifest(): MetadataRoute.Manifest {
   return {
     name: brand.name,
