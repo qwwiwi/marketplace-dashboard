@@ -2,6 +2,7 @@
 // ok / error (a failed check; error code stays null – a check failure is not one of the run
 // error codes of 0011) / skipped (nothing to check); rows_raw = items checked,
 // rows_upserted = items that failed.
+import { MARKETPLACES } from '../../../../packages/queries/src/marketplaces.ts';
 import { addDays, mskDate, mskParts } from '../time.ts';
 import { FOR_PAY_SOURCE_TYPES } from './wb.ts';
 import type { JobContext, JobDef } from './types.ts';
@@ -28,7 +29,8 @@ export interface FinanceWeekCheck {
 /**
  * Closed week: forPaySum of the weekly report(s) of the list (or of the daily reports of the
  * week when no weekly list was fetched) vs the forPay part of finance_line of the week's
- * daily reports. Latest stored list answer per report wins.
+ * reports – daily or weekly, whichever the cabinet's ledger is built from (wb.finance keeps one
+ * period, so no report is counted twice). Latest stored list answer per report wins.
  */
 export async function financeWeek(ctx: Pick<JobContext, 'sql' | 'accountId'>, from: string, to: string): Promise<FinanceWeekCheck> {
   const rows = await ctx.sql<{ expected: string | null; actual: string; weekly: number; daily: number }[]>`
@@ -48,7 +50,7 @@ export async function financeWeek(ctx: Pick<JobContext, 'sql' | 'accountId'>, fr
     select
       coalesce((select sum(for_pay_sum) from weekly), (select sum(for_pay_sum) from daily))::numeric(14,2)::text as expected,
       coalesce((select sum(f.amount) from core.finance_line f
-                where f.account_id = ${ctx.accountId} and f.report_id in (select report_id from daily)
+                where f.account_id = ${ctx.accountId} and f.report_id in (select report_id from wk)
                   and f.source_type = any(${[...FOR_PAY_SOURCE_TYPES]}::text[])), 0)::numeric(14,2)::text as actual,
       (select count(*) from weekly)::int as weekly,
       (select count(*) from daily)::int as daily`;
@@ -110,7 +112,8 @@ const martGapsJob: JobDef = {
       from core.account a
       cross join generate_series(${from}::date, ${to}::date, interval '1 day') g
       left join mart.account_day m on m.account_id = a.id and m.day = g::date
-      where exists (select 1 from core.order_line o where o.account_id = a.id)`;
+      where a.marketplace::text = any(${[...MARKETPLACES]}::text[])
+        and exists (select 1 from core.order_line o where o.account_id = a.id)`;
     ctx.counters.rowsRaw = got[0]?.checked ?? 0;
     ctx.counters.rowsUpserted = got[0]?.missing ?? 0;
     if (ctx.counters.rowsRaw === 0) ctx.outcome.status = 'skipped';
@@ -118,18 +121,26 @@ const martGapsJob: JobDef = {
   },
 };
 
+/** The marketplaces (column m) whose data must be there: Ozon next to WB only once its cabinet exists. */
+const configured = (ctx: Pick<JobContext, 'sql'>) => ctx.sql`(
+  select e.m from unnest(${[...MARKETPLACES]}::text[]) as e(m)
+  where e.m <> 'ozon' or ${MARKETPLACES.length === 1} or exists (select 1 from core.account where marketplace = 'ozon')) c`;
+
 const stocksFreshJob: JobDef = {
   name: 'qa.stocks_fresh',
   source: 'qa',
   async run(ctx) {
-    // Every configured source on its own: WB always, Ozon once its
-    // cabinet exists. A source without any successful run fails – a healthy WB masks nothing.
+    // Every configured source of this installation on its own: WB always, Ozon once its
+    // cabinet exists (always, when it is the only one). A source without any successful run fails – a healthy WB masks nothing.
+    // The seller's own warehouses (ozon.stocks_fbs) are watched from their first load: a collector may not send them.
     const got = await ctx.sql<{ fresh: boolean }[]>`
       select coalesce(bool_and(coalesce(j.last_ok > now() - interval '2 hours', false)), false) as fresh
-      from (select 'wb.stocks' as job
-            union all select 'ozon.stocks' where exists (select 1 from core.account where marketplace = 'ozon')) s
+      from (select c.m || '.stocks' as job from ${configured(ctx)}
+            union all
+            select 'ozon.stocks_fbs' from ${configured(ctx)}
+            where c.m = 'ozon' and exists (select 1 from ops.sync_run where job = 'ozon.stocks_fbs' and status = 'ok')) s
       left join (select job, max(finished_at) as last_ok from ops.sync_run
-                 where job in ('wb.stocks', 'ozon.stocks') and status = 'ok' group by job) j on j.job = s.job`;
+                 where job in ('wb.stocks', 'ozon.stocks', 'ozon.stocks_fbs') and status = 'ok' group by job) j on j.job = s.job`;
     ctx.counters.rowsRaw = 1;
     if (!got[0]?.fresh) {
       ctx.counters.rowsUpserted = 1;
@@ -146,8 +157,7 @@ const keyExpiryJob: JobDef = {
     // fails the check instead of being skipped by bool_and.
     const got = await ctx.sql<{ ok: boolean }[]>`
       select coalesce(bool_and(coalesce(k.expires_at > now() + interval '14 days', false)), false) as ok
-      from (select 'wb' as source
-            union all select 'ozon' where exists (select 1 from core.account where marketplace = 'ozon')) s
+      from (select c.m as source from ${configured(ctx)}) s
       left join ops.key_status k on k.source = s.source`;
     ctx.counters.rowsRaw = 1;
     if (!got[0]?.ok) {

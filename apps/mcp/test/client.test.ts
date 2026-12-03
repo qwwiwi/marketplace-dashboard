@@ -68,7 +68,7 @@ describe.skipIf(inject('pg').skip)('reference MCP client', () => {
     await client.connect(transport);
     expect(client.getServerVersion()?.name).toBe('mpdash-analytics');
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(13);
+    expect(tools).toHaveLength(14);
     expect(tools.every((t) => t.annotations?.readOnlyHint === true)).toBe(true);
     const res = await client.callTool({ name: 'get_sync_status', arguments: {} });
     expect(res.isError).toBeFalsy();

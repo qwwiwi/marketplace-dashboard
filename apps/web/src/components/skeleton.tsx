@@ -5,17 +5,6 @@
 
 const range = (n: number): number[] => Array.from({ length: n }, (_, i) => i);
 
-/** Lines of a list inside a card that streams in later. Decoration only: the owner announces loading. */
-export function SkeletonRows({ rows = 4 }: { rows?: number }) {
-  return (
-    <div className="skeleton-rows" aria-hidden="true">
-      {range(rows).map((i) => (
-        <div key={i} className="skeleton-line" />
-      ))}
-    </div>
-  );
-}
-
 function SkeletonTiles({ count }: { count: number }) {
   return (
     <div className="tiles" aria-hidden="true">

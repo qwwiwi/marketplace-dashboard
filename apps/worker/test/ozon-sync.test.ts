@@ -111,19 +111,21 @@ describe('all Ozon jobs on recorded responses', () => {
     expect(src).toEqual([{ source: 'ozon' }, { source: 'ozon_perf' }]);
   });
 
-  it('postings: one line per posting + sku, line total, cancel status, Moscow day, scheme', async () => {
+  it('postings: one line per posting + sku, line total at the seller price, cancel status, Moscow day, scheme', async () => {
     const h = await harness(db);
     await runJob(h.deps, 'ozon.products', 'nightly');
     await runJob(h.deps, 'ozon.postings_fbo', 'hourly');
     await runJob(h.deps, 'ozon.postings_fbs', 'hourly');
-    const rows = await db.admin<{ order_key: string; scheme: string; status: string; quantity: number; price_buyer: string; day: string; linked: boolean }[]>`
-      select order_key, scheme, status, quantity, price_buyer, ((ordered_at at time zone 'Europe/Moscow')::date)::text as day,
+    const rows = await db.admin<{ order_key: string; scheme: string; status: string; quantity: number; price_seller: string; price_buyer: string | null; day: string; linked: boolean }[]>`
+      select order_key, scheme, status, quantity, price_seller, price_buyer, ((ordered_at at time zone 'Europe/Moscow')::date)::text as day,
              product_id is not null as linked
       from core.order_line order by order_key`;
+    // Seller price: financial_data price (1111-0001-1), products[].price without a financial
+    // line (the other two); no customer_price in these answers – no buyer price.
     expect(rows).toEqual([
-      { order_key: '1111-0001-1:9001', scheme: 'FBO', status: 'delivered', quantity: 1, price_buyer: '1200.00', day: '2026-11-25', linked: true },
-      { order_key: '1111-0002-1:9002', scheme: 'FBO', status: 'cancelled', quantity: 2, price_buyer: '1600.00', day: '2026-11-26', linked: true },
-      { order_key: '2222-0001-1:9001', scheme: 'FBS', status: 'ordered', quantity: 2, price_buyer: '2300.00', day: '2026-11-27', linked: true },
+      { order_key: '1111-0001-1:9001', scheme: 'FBO', status: 'delivered', quantity: 1, price_seller: '1200.00', price_buyer: null, day: '2026-11-25', linked: true },
+      { order_key: '1111-0002-1:9002', scheme: 'FBO', status: 'cancelled', quantity: 2, price_seller: '1600.00', price_buyer: null, day: '2026-11-26', linked: true },
+      { order_key: '2222-0001-1:9001', scheme: 'FBS', status: 'ordered', quantity: 2, price_seller: '2300.00', price_buyer: null, day: '2026-11-27', linked: true },
     ]);
     // Window filter = Moscow days of the hourly window (3 days), Client-Id + Api-Key headers.
     const fbo = h.oz.calls.find((c) => c.path === '/v3/posting/fbo/list');
@@ -304,10 +306,11 @@ describe('finance (accruals) and the ad double-count rule', () => {
     const mp = await db.admin<{ p: string }[]>`
       select sum(a.payout)::text as p from mart.account_day a join core.account c on c.id = a.account_id where c.marketplace = 'ozon'`;
     expect(mp[0]?.p).toBe(led[0]?.p);
-    // total_day sums both marketplaces, day by day.
+    // total_day sums both marketplaces, day by day; payout is null while a cabinet day has no report (0026).
     const diff = await db.admin<{ n: number }[]>`
       select count(*)::int as n from mart.total_day t
-      join (select day, sum(orders_sum) as o, sum(ad_spend) as ad, sum(payout) as p, sum(buyouts_sum) as b
+      join (select day, sum(orders_sum) as o, sum(ad_spend) as ad, sum(buyouts_sum) as b,
+                   case when bool_or(payout is null) then null else sum(payout) end as p
             from mart.account_day group by day) a on a.day = t.day
       where (t.orders_sum, t.ad_spend, t.payout, t.buyouts_sum) is distinct from (a.o, a.ad, a.p, a.b)`;
     expect(diff[0]?.n).toBe(0);
@@ -513,7 +516,7 @@ describe('errors, secrets, keys, backfill', () => {
       select source, job, window_from::text from ops.backfill_task order by id`;
     expect(t.map((x) => `${x.source}/${x.job}/${x.window_from}`)).toEqual([
       'ozon/ozon.postings_fbo/2026-10-15', 'ozon/ozon.postings_fbo/2026-11-01',
-      'mart/mart.recompute/2026-10-15', 'mart/mart.recompute/2026-11-15',
+      'mart:ozon/mart.recompute/2026-10-15', 'mart:ozon/mart.recompute/2026-11-15',
     ]);
     let n = 0;
     while ((await runNextBackfill(h.deps)) !== null) n += 1;

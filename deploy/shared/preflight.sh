@@ -2,11 +2,13 @@
 # Read-only checks of the shared host before deploy/shared/up.sh. Changes nothing:
 # no files, no daemon calls except reads (systemctl is-active, docker info / ps / image
 # inspect, ss, df, iptables -S / -C, caddy validate of the CURRENT config, curl to the Caddy admin API).
-# Prints OK / PLAN / FAIL lines and the plan; exits 1 on anything unexpected.
+# Prints OK / PLAN / WARN / FAIL lines and the plan; exits 1 on a FAIL.
 #
 # Usage: sudo deploy/shared/preflight.sh [--images mpdash-app-<tag>.tar | --archive-size BYTES]
 #   --archive-size: run BEFORE copying the archive; its size counts against the free space.
 set -euo pipefail
+# The caller's stdin may be the rest of a block of commands (ssh HOST bash -s): nothing here may read it.
+exec </dev/null
 
 # shellcheck source=deploy/shared/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -24,9 +26,19 @@ done
 fails=0
 ok() { echo "OK    $*"; }
 plan() { echo "PLAN  $*"; }
+warn() { echo "WARN  $*"; }
 bad() { echo "FAIL  $*"; fails=$((fails + 1)); }
 
 echo "== preflight of the shared host for compose project '$MPDASH_PROJECT' (read-only)"
+others="$(other_instances | tr '\n' ' ')"
+if [ -n "$others" ]; then ok "instance '$MPDASH_INSTANCE' in $MPDASH_ROOT, next to: $others"; fi
+if [ "$MPDASH_DEMO" = 1 ]; then ok "demo (MPDASH_DEMO=1): no worker, no marketplace keys"; fi
+if [ -n "$MPDASH_MARKETPLACES_ERROR" ]; then bad "$MPDASH_MARKETPLACES_ERROR"
+else
+  ok "marketplaces: $MPDASH_MARKETPLACES (MPDASH_MARKETPLACES; another marketplace needs no key file)"
+  pending="$(marketplaces_pending)"
+  [ -z "$pending" ] || plan "$pending"
+fi
 
 # --- user and tools --------------------------------------------------------------------
 if [ "$(id -u)" = "0" ]; then ok "running as root"; else bad "run as root (sudo): the system Docker daemon and /srv/mpdash are root-only"; fi
@@ -55,29 +67,8 @@ fi
 # --- capacity ---------------------------------------------------------------------------
 cpus="$(nproc 2>/dev/null || echo 0)"
 if [ "$cpus" -ge "$MPDASH_MIN_CPUS" ]; then ok "$cpus CPUs (stack limit 3.0)"; else bad "$cpus CPUs, need at least $MPDASH_MIN_CPUS"; fi
-avail_kb="$(awk '/^MemAvailable:/ {print $2}' "$MPDASH_PROC_MEMINFO" 2>/dev/null || true)"
-avail_mb=$(( ${avail_kb:-0} / 1024 ))
-if [ "$avail_mb" -ge "$MPDASH_MIN_MEM_MB" ]; then
-  ok "MemAvailable ${avail_mb} MiB (stack limit 4064 MiB, need ${MPDASH_MIN_MEM_MB})"
-else
-  bad "MemAvailable ${avail_mb} MiB < ${MPDASH_MIN_MEM_MB} MiB – the stack would squeeze the other services"
-fi
-# Real partitions of /srv/mpdash and of the docker root, checked BEFORE the archive is copied:
-# the archive (in /srv/mpdash/images) and the loaded image (docker root) both count.
-probe="$MPDASH_ROOT"
-while [ ! -e "$probe" ]; do probe="$(dirname "$probe")"; done
-droot="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
-[ -n "$droot" ] && [ -e "$droot" ] || { bad "cannot read DockerRootDir"; droot=""; }
-for pair in "srv:$probe" "docker:$droot"; do
-  where="${pair#*:}"
-  [ -n "$where" ] || continue
-  part="$(df -Pk "$where" | awk 'NR == 2 {print $1 " on " $6}')"
-  kb="$(df -Pk "$where" | awk 'NR == 2 {print $4}')"
-  if [ -n "$images_tar" ] && [ -f "$images_tar" ]; then size_kb=0; else size_kb="$archive_kb"; fi
-  left_gb=$(( (kb - size_kb) / 1048576 ))
-  if [ "$left_gb" -ge "$MPDASH_MIN_DISK_GB" ]; then ok "free on $where ($part): ${left_gb} GiB after the archive (min $MPDASH_MIN_DISK_GB)"; else bad "free on $where ($part): ${left_gb} GiB after the archive < ${MPDASH_MIN_DISK_GB} GiB – do not copy it"; fi
-done
-[ ! -e "$MPDASH_WATCHDOG_FLAG" ] || bad "disk watchdog stop flag $MPDASH_WATCHDOG_FLAG: $(cat "$MPDASH_WATCHDOG_FLAG")"
+# shellcheck disable=SC2119 # the arguments of this script are not for it
+check_capacity
 
 # --- host isolation: mpdash-fw (deploy/shared/mpdash-fw.sh) and the listeners it keeps out of reach ----
 # A container on a Docker bridge can open connections to every address of the host; mpdash-fw drops
@@ -87,7 +78,7 @@ if fw="$("$MPDASH_SHARED_DIR/mpdash-fw.sh" status 2>&1)"; then
   fw_ok=1
   case "${fw%% *}" in
     active) ok "mpdash-fw: ${fw#* }" ;;
-    *) plan "mpdash-fw: ${fw#* } – up.sh puts MPDASH-FW in INPUT / PREROUTING (iptables, ip6tables) and enables mpdash-fw.service" ;;
+    *) plan "mpdash-fw: ${fw#* } – up.sh puts $MPDASH_FW_CHAIN in INPUT / PREROUTING (iptables, ip6tables) and enables $MPDASH_FW_UNIT_NAME" ;;
   esac
 else
   bad "mpdash-fw cannot be installed: $fw – stop and ask"
@@ -96,8 +87,13 @@ fi
 # keeps Docker – and every mpdash container – down instead of up without isolation.
 if boot="$("$MPDASH_SHARED_DIR/mpdash-fw.sh" boot 2>&1)"; then
   ok "mpdash-fw boot: ${boot#* }"
+elif [ "$MPDASH_INSTANCE" != mpdash ]; then
+  # A foreign file is a FAIL above; anything else is a first start or an interrupted one.
+  plan "mpdash-fw boot: $boot – up.sh writes and enables it (before docker.service; Docker does not depend on it)"
 elif [ "${boot%% *}" = absent ]; then
   plan "mpdash-fw boot: $boot – up.sh writes $MPDASH_FW_DROPIN (Requires= / After=mpdash-fw.service)"
+elif [ "${boot%% *}" = notloaded ]; then
+  plan "mpdash-fw boot: $boot – up.sh runs systemctl daemon-reload and checks again"
 else
   bad "mpdash-fw boot: $boot – stop and ask"
 fi
@@ -118,18 +114,59 @@ fi
 # --- ports: 127.0.0.1 listeners of the stack must be free or already ours ----------------
 ours="$(docker ps --filter "label=com.docker.compose.project=$MPDASH_PROJECT" --format '{{.Ports}}' 2>/dev/null || true)"
 listeners="$(ss -Htln 2>/dev/null | awk '{print $4}')"
+# port_owner PORT – the container that publishes it, else the program that listens (ss -p, root only).
+port_owner() {
+  local who
+  who="$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E ":$1->" | awk '{print "container " $1}' | tr '\n' ' ' || true)"
+  [ -n "$who" ] || who="$(ss -Htlnp 2>/dev/null | awk -v p="[:.]$1\$" '$4 ~ p' | grep -oE 'users:.*' | sort -u | tr '\n' ' ' || true)"
+  echo "${who:-owner unknown}"
+}
 for port in "${MPDASH_PORTS[@]}"; do
   if ! grep -qE "[:.]${port}\$" <<<"$listeners"; then
     ok "port $port free"
   elif grep -q "127.0.0.1:${port}->" <<<"$ours"; then
     ok "port $port held by project $MPDASH_PROJECT (update)"
   else
-    bad "port $port is in use by something else ($(grep -E "[:.]${port}\$" <<<"$listeners" | tr '\n' ' '))"
+    bad "port $port is in use by something else ($(grep -E "[:.]${port}\$" <<<"$listeners" | tr '\n' ' ')): $(port_owner "$port")"
   fi
+done
+# What another install has, also while it is stopped.
+web_domain="" mcp_domain=""
+if [ -s "$MPDASH_ENV_FILE" ]; then
+  web_domain="$(grep -m1 '^MPDASH_WEB_DOMAIN=' "$MPDASH_ENV_FILE" | cut -d= -f2- || true)"
+  mcp_domain="$(grep -m1 '^MPDASH_MCP_DOMAIN=' "$MPDASH_ENV_FILE" | cut -d= -f2- || true)"
+fi
+while IFS= read -r c; do [ -z "$c" ] || bad "$c"; done < <(instance_conflicts "$web_domain" "$mcp_domain")
+
+# --- names: containers, bridges, files -----------------------------------------------------
+all_names="$(docker ps -a --format '{{.Names}} project={{.Label "com.docker.compose.project"}}' 2>/dev/null || true)"
+for svc in "${MPDASH_CORE_SERVICES[@]}" mcp bot; do
+  hit="$(awk -v n="$MPDASH_PROJECT-$svc-1" -v p="project=$MPDASH_PROJECT" '$1 == n && $2 != p {print $2}' <<<"$all_names")"
+  [ -z "$hit" ] || bad "container name $MPDASH_PROJECT-$svc-1 is in use by something else ($hit)"
+done
+for br in "${MPDASH_BRIDGES[@]}"; do
+  [ -e "$MPDASH_SYS_NET/$br" ] || continue
+  owner="" ours_br=0
+  for id in $(docker network ls -q --no-trunc 2>/dev/null || true); do
+    read -r name have < <(docker network inspect --format '{{.Name}} {{index .Options "com.docker.network.bridge.name"}}' "$id" 2>/dev/null || true) || true
+    [ "${have:-}" = "$br" ] || continue
+    owner="$name"
+    if mpdash_network_ids 2>/dev/null | grep -qxF "$id"; then ours_br=1; fi
+  done
+  [ "$ours_br" -eq 1 ] || bad "interface $br exists and is not a network of $MPDASH_PROJECT (owner: ${owner:-not a Docker network})"
+done
+if [ -e "$MPDASH_CRON_FILE" ] && ! file_ours "$MPDASH_CRON_FILE" "$MPDASH_STATE_DIR/cron-installed"; then
+  bad "$MPDASH_CRON_FILE exists and is not the file up.sh wrote"
+fi
+for f in "$MPDASH_CADDY_TARGET" "$MPDASH_CADDY_SECRET"; do
+  if [ -e "$f" ] && ! grep -qxF "$(sha256_file "$f") $f" "$MPDASH_STATE_DIR/caddy-installed" 2>/dev/null; then bad "$f exists and is not the file caddy-add.sh installed"; fi
 done
 
 # --- compose project state ----------------------------------------------------------------
 foreign="$(foreign_resources 2>/dev/null || true)"
+while read -r _ id; do
+  [ -z "$id" ] || foreign="$foreign $(docker inspect --format '{{.Name}}' "$id" 2>/dev/null || true)"
+done <<<"$foreign"
 if [ -n "$foreign" ]; then bad "labelled '$MPDASH_PROJECT' but not recorded in $MPDASH_OWNED_FILE: $(tr '\n' ' ' <<<"$foreign")– not ours"; fi
 if db_exists && [ ! -s "$MPDASH_ENV_FILE" ]; then bad "database exists but $MPDASH_ENV_FILE is missing or empty – restore it, never regenerate"; fi
 n="$(docker ps -a --filter "label=com.docker.compose.project=$MPDASH_PROJECT" -q 2>/dev/null | wc -l | tr -d ' ')"
@@ -180,9 +217,14 @@ if [ -f "$MPDASH_CADDYFILE" ]; then
   ok "Caddyfile $MPDASH_CADDYFILE"
   if getent passwd "$MPDASH_CADDY_USER" >/dev/null 2>&1 && getent group "$MPDASH_CADDY_USER" >/dev/null 2>&1; then ok "user and group $MPDASH_CADDY_USER exist"; else bad "no user / group $MPDASH_CADDY_USER"; fi
   if caddy_validate; then ok "current Caddy config validates as $MPDASH_CADDY_USER"; else bad "current Caddy config does not validate as $MPDASH_CADDY_USER – fix that first, caddy-add.sh would not reload"; fi
-  if caddy_live_matches_file 2>/dev/null; then ok "running Caddy config == adapted $MPDASH_CADDYFILE"; else bad "running Caddy config differs from $MPDASH_CADDYFILE (or the admin API does not answer) – a reload would change the other sites"; fi
-  if caddy_top_imports | grep -qxF "$MPDASH_CADDY_SITES_DIR/*.caddy"; then
+  if caddy_live_matches_file 2>/dev/null; then ok "running Caddy config == adapted $MPDASH_CADDYFILE"
+  elif [ -f "$MPDASH_STATE_DIR/caddy-pending" ]; then plan "Caddy: an interrupted caddy-add.sh – run it again, it finishes or undoes that run"
+  else bad "running Caddy config differs from $MPDASH_CADDYFILE (or the admin API does not answer) – a reload would change the other sites"; fi
+  if caddy_import_present; then
     plan "Caddy: put $MPDASH_CADDY_TARGET (line '$MPDASH_CADDY_IMPORT_LINE' present)"
+    if caddy_import_foreign; then
+      warn "Caddy: the line '$MPDASH_CADDY_IMPORT_LINE' in $MPDASH_CADDYFILE was added by another stack or by hand. Its rollback may take the line out, and our sites go with it. After any change of that stack run $MPDASH_SHARED_DIR/smoke.sh; if the line is gone: $MPDASH_SHARED_DIR/caddy-add.sh --add-import"
+    fi
   else
     plan "Caddy: caddy-add.sh --add-import appends ONE line '$MPDASH_CADDY_IMPORT_LINE' (hash-checked backup in $MPDASH_STATE_DIR)"
   fi

@@ -2,6 +2,8 @@
 // Zod fields (the same schema accepts JSON values from MCP and strings from a query string).
 import { z } from 'zod';
 
+import { MARKETPLACES, perMarketplace } from './marketplaces.ts';
+
 /** numeric/bigint columns come from postgres.js as strings; null stays null. */
 export function num(v: string | number | bigint | null | undefined): number | null {
   if (v === null || v === undefined) return null;
@@ -79,7 +81,11 @@ export function listParam<const T extends readonly [string, ...string[]]>(allowe
   return z.preprocess(split, z.array(z.enum(allowed)).min(1).max(allowed.length));
 }
 
-export const Marketplace = z.enum(['wb', 'ozon']).meta({ description: 'Marketplace: wb – Wildberries, ozon – Ozon' });
+/** «wb – Wildberries, ozon – Ozon»: the values of this installation. */
+export const MARKETPLACE_VALUES = perMarketplace({ wb: 'wb – Wildberries', ozon: 'ozon – Ozon' }, ', ');
+
+/** Only the marketplaces of this installation (marketplaces.ts); the type keeps both. */
+export const Marketplace = z.enum(MARKETPLACES).meta({ description: `Marketplace: ${MARKETPLACE_VALUES}` });
 export type Marketplace = z.infer<typeof Marketplace>;
 
 /** z.object shape with the same schema under every key (typed, no casts at call sites). */

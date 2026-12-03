@@ -25,7 +25,8 @@ const Env = z.object({
   MPDASH_DB_NAME: z.string().default('postgres'),
   MPDASH_DB_USER: z.string().default('mpdash_app'),
   MPDASH_DB_PASSWORD_FILE: z.string().optional(),
-  MPDASH_DB_POOL: z.coerce.number().int().min(1).max(8).default(4),
+  // At most 7: mpdash_app may hold 10 connections, 2 of them go to the device login (lib/db.ts).
+  MPDASH_DB_POOL: z.coerce.number().int().min(1).max(7).default(4),
   // Shared host: every request must carry X-Mpdash-Edge with this value (added by Caddy).
   MPDASH_EDGE_SECRET: EdgeSecret,
   // Login by Telegram (docs/web/README.md): the bot token checks Mini App initData and the
@@ -35,7 +36,36 @@ const Env = z.object({
   MPDASH_SUPABASE_SERVICE_KEY_FILE: z.string().optional(),
   // Oldest initData accepted (Telegram's auth_date), seconds.
   MPDASH_TG_INITDATA_MAX_AGE_SEC: z.coerce.number().int().min(60).max(86_400).default(3600),
+  // Public origin of the cabinet: links of the device login (docs/api/cli-login.md), the CLI and
+  // the agent prompt. Without it the origin of MPDASH_AUTH_ISSUER.
+  MPDASH_PUBLIC_URL: z.string().url().optional(),
+  // Public MCP endpoint shown on «Подключения и API» and given to the CLI.
+  MPDASH_MCP_PUBLIC_URL: z.string().url().optional(),
 });
+
+export interface PublicUrls {
+  /** Origin of the cabinet. */
+  web: string;
+  /** MCP endpoint. */
+  mcp: string;
+}
+
+/** Public addresses of this deployment. No defaults: every installation has its own domains. */
+export function loadPublicUrls(env: NodeJS.ProcessEnv = process.env): PublicUrls {
+  const e = Env.parse(env);
+  const web = e.MPDASH_PUBLIC_URL ?? e.MPDASH_AUTH_ISSUER;
+  if (!web) throw new Error('MPDASH_PUBLIC_URL or MPDASH_AUTH_ISSUER is required');
+  if (!e.MPDASH_MCP_PUBLIC_URL) throw new Error('MPDASH_MCP_PUBLIC_URL is required');
+  return { web: new URL(web).origin, mcp: e.MPDASH_MCP_PUBLIC_URL };
+}
+
+let cachedPublic: PublicUrls | null = null;
+
+/** Public addresses of this process, read once. */
+export function publicUrls(): PublicUrls {
+  cachedPublic ??= loadPublicUrls();
+  return cachedPublic;
+}
 
 export interface AuthConfig {
   supabaseUrl: string;

@@ -1,5 +1,6 @@
 // Helpers shared by the marketplace jobs (WB, Ozon Seller, Ozon Performance).
 // Each page is written in one transaction: raw response + core upsert + cursor (architecture 3.4).
+import type { MarketplaceId } from '../../../../packages/queries/src/marketplaces.ts';
 import { insertRaw, upsert, type Db, type RawInput, type Row, type UpsertSpec } from '../db/index.ts';
 import { WorkerError } from '../errors.ts';
 import type { HttpResponse } from '../sources/http.ts';
@@ -25,6 +26,50 @@ export async function storeRawAs(
   });
   if (raw.inserted) ctx.counters.rowsRaw += 1;
   return raw.id;
+}
+
+/**
+ * Cabinet days whose financial report is now loaded (core.finance_day, 0026): the marts show
+ * their ledger, other days stay null. Idempotent; not counted as a change (a repeat is 0).
+ */
+export async function markFinanceDays(tx: Db, accountId: number, days: readonly string[]): Promise<void> {
+  const uniq = [...new Set(days)];
+  if (uniq.length === 0) return;
+  await tx`
+    insert into core.finance_day (account_id, day)
+    select ${accountId}, d from unnest(${uniq}::date[]) as d
+    on conflict (account_id, day) do nothing`;
+}
+
+/**
+ * ops.backfill_task.source of a recompute owed to one marketplace: only the data windows of that one
+ * hold it (runNextBackfill), and each marketplace has its own row for the same dates. A recompute
+ * asked for by hand (or queued by an earlier version) has 'mart' and waits for the windows of both.
+ */
+export const martSource = (marketplace: MarketplaceId): string => `mart:${marketplace}`;
+
+/**
+ * The conflict rule of a queue row asked for again: pending anew with all its attempts, and rev tells a
+ * run that is computing it at this moment to leave it queued (runNextBackfill). A recompute takes it
+ * whatever its status; a data window only when it is done or failed (enqueueBackfill).
+ */
+export const askedAgain = (db: Db) => db`
+  on conflict (source, job, window_from, window_to) do update
+  set status = 'pending', attempts = 0, retry_at = null, rev = ops.backfill_task.rev + 1`;
+
+/**
+ * Queues the marts of these days; the worker computes them by itself (runNextBackfill). Call it in the
+ * transaction that changes the rows. Whole months, so that the queue has one row a month whatever days
+ * come. A month that is being computed at this moment is computed once more (rev).
+ */
+export async function queueMarts(tx: Db, marketplace: MarketplaceId, days: readonly string[]): Promise<void> {
+  if (days.length === 0) return;
+  await tx`
+    insert into ops.backfill_task (source, job, window_from, window_to)
+    select ${martSource(marketplace)}, 'mart.recompute', m, (m + interval '1 month')::date - 1
+    from (select distinct date_trunc('month', d::timestamp)::date as m from unnest(${[...days]}::date[]) d) x
+    order by m
+    ${askedAgain(tx)}`;
 }
 
 /** Last row wins for rows with the same conflict key (one INSERT may not touch a row twice). */

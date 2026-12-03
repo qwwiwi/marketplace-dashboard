@@ -39,8 +39,8 @@ export const WB_BUCKETS: Record<string, BucketSpec> = {
 };
 
 export const WB_ROUTES: readonly Readonly<Route>[] = frozenRoutes([
-  { method: 'GET', host: WB_HOSTS.statistics, template: '/api/v1/supplier/orders', bucket: 'stat.orders' },
-  { method: 'GET', host: WB_HOSTS.statistics, template: '/api/v1/supplier/sales', bucket: 'stat.sales' },
+  { method: 'GET', host: WB_HOSTS.statistics, template: '/api/v1/supplier/orders', bucket: 'stat.orders', timeoutMs: 300_000 },
+  { method: 'GET', host: WB_HOSTS.statistics, template: '/api/v1/supplier/sales', bucket: 'stat.sales', timeoutMs: 300_000 },
   { method: 'POST', host: WB_HOSTS.analytics, template: '/api/analytics/v1/order-feed', bucket: 'an.order_feed' },
   { method: 'POST', host: WB_HOSTS.analytics, template: '/api/analytics/v1/stocks-report/wb-warehouses', bucket: 'an.stocks' },
   { method: 'POST', host: WB_HOSTS.analytics, template: '/api/analytics/v3/sales-funnel/products/history', bucket: 'an.funnel' },

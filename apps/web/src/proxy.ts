@@ -10,7 +10,9 @@ import { authConfig, edgeSecret } from './lib/env.ts';
 import { supabaseServer } from './lib/supabase.ts';
 import { newTgNonce, nonceDecision, TG_NONCE_COOKIE, tgNonceCookieOptions } from './lib/tg-nonce.ts';
 
-const PUBLIC_PREFIXES = ['/login', '/oauth/consent', '/forbidden'];
+// /oauth/device, /oauth/token, /oauth/revoke: the device login endpoints of the CLI (no session).
+// /cli: the downloadable mpdash CLI (public file, still behind the edge check of this proxy).
+const PUBLIC_PREFIXES = ['/login', '/oauth/consent', '/oauth/device', '/oauth/token', '/oauth/revoke', '/cli', '/forbidden'];
 
 function isPublic(path: string): boolean {
   return PUBLIC_PREFIXES.some((p) => path === p || path.startsWith(`${p}/`));
@@ -75,7 +77,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
 export const config = {
   matcher: [
     {
-      source: '/((?!_next/static|_next/image|brand/|favicon.ico|manifest.webmanifest).*)',
+      source: '/((?!_next/static|_next/image|brand/|vendor/|favicon.ico|manifest.webmanifest).*)',
       missing: [
         { type: 'header', key: 'next-router-prefetch' },
         { type: 'header', key: 'purpose', value: 'prefetch' },

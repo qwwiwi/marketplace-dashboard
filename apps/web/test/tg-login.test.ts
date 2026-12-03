@@ -12,7 +12,7 @@ import { mintLoginToken } from '@mpdash/queries/login-link';
 import { allowedUserByEmail, resolveViewer } from '../src/lib/auth.ts';
 import type { AuthConfig } from '../src/lib/env.ts';
 import { LoginLimiter } from '../src/lib/login-limit.ts';
-import { supabaseServer, verifiedClaims } from '../src/lib/supabase.ts';
+import { currentAccount, supabaseServer, verifiedClaims } from '../src/lib/supabase.ts';
 import { linkLoginRedirect, sameOrigin, telegramLoginReply, type TgLoginDeps } from '../src/lib/tg-login.ts';
 import { type FakeGoTrue, type FakeUser, startFakeGoTrue } from './fake-gotrue.ts';
 import { closeDb, Jar, OWNER, respell, seed, STRANGER, type TestDb, testDb } from './helpers.ts';
@@ -75,7 +75,7 @@ function sessionCookie(jar: Jar) {
 
 async function viewerOf(jar: Jar) {
   const client = supabaseServer(cfg, jar);
-  return resolveViewer({ getClaims: () => verifiedClaims(client), lookup: (e) => allowedUserByEmail(db.app, e), issuer: cfg.issuer, now: () => new Date() });
+  return resolveViewer({ getClaims: () => verifiedClaims(client), lookup: (e) => allowedUserByEmail(db.app, e), currentAccount: () => currentAccount(client), issuer: cfg.issuer, now: () => new Date() });
 }
 
 describe('POST /login/telegram (Mini App initData)', () => {
@@ -85,7 +85,7 @@ describe('POST /login/telegram (Mini App initData)', () => {
     const r = await telegramLoginReply({ initData: initDataFor(OWNER_TG), next: '/stocks' }, '198.51.100.1', new LoginLimiter(20), deps(jar), true);
     expect(r).toEqual({ status: 200, body: { ok: true, next: '/stocks' } });
     expect(sessionCookie(jar)?.options).toMatchObject({ httpOnly: true, secure: true, sameSite: 'lax', path: '/' });
-    expect(await viewerOf(jar)).toEqual({ kind: 'allowed', email: OWNER, role: 'owner' });
+    expect(await viewerOf(jar)).toEqual({ kind: 'allowed', email: OWNER, role: 'owner', userId: expect.any(String) });
   });
 
   it('an unknown Telegram id gets 403 and no session, GoTrue is not asked', async (t) => {
@@ -169,7 +169,7 @@ describe('POST /login/link/confirm (one-time link of the bot)', () => {
     const token = mintLoginToken(BOT_TOKEN, OWNER_TG, Math.floor(Date.now() / 1000));
     const jar = new Jar();
     expect(await linkLoginRedirect(token, '203.0.113.1', new LoginLimiter(20), deps(jar))).toBe('/');
-    expect(await viewerOf(jar)).toEqual({ kind: 'allowed', email: OWNER, role: 'owner' });
+    expect(await viewerOf(jar)).toEqual({ kind: 'allowed', email: OWNER, role: 'owner', userId: expect.any(String) });
     const jar2 = new Jar();
     expect(await linkLoginRedirect(token, '203.0.113.1', new LoginLimiter(20), deps(jar2))).toBe('/login/link?e=used');
     expect(sessionCookie(jar2)).toBeUndefined();

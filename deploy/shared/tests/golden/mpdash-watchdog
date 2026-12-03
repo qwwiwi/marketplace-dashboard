@@ -1,0 +1,6 @@
+# mpdash disk watchdog (deploy/shared/watchdog.sh): stops the worker when /srv/mpdash holds more
+# than 20 GiB or the host has less than 25 GiB free. Written by up.sh, removed by rollback.sh.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+HOME=/root
+*/5 * * * * root /srv/mpdash/src/deploy/shared/watchdog.sh >/dev/null 2>&1

@@ -7,13 +7,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { allowedUserByEmail, checkSessionClaims, resolveViewer, safeNextPath, type ViewerDeps } from '../src/lib/auth.ts';
 import type { AuthConfig } from '../src/lib/env.ts';
-import { supabaseServer, verifiedClaims } from '../src/lib/supabase.ts';
+import { currentAccount, supabaseServer, verifiedClaims } from '../src/lib/supabase.ts';
 import { type FakeGoTrue, type FakeUser, startFakeGoTrue } from './fake-gotrue.ts';
-import { closeDb, Jar, OWNER, seed, SELLER, STRANGER, type TestDb, testDb } from './helpers.ts';
+import { closeDb, Jar, OWNER, OWNER_ID, seed, SELLER, SELLER_ID, STRANGER, type TestDb, testDb } from './helpers.ts';
 
-const owner: FakeUser = { id: '00000000-0000-4000-8000-000000000001', email: OWNER, password: 'owner-pass-1' };
+const owner: FakeUser = { id: OWNER_ID, email: OWNER, password: 'owner-pass-1' };
 const stranger: FakeUser = { id: '00000000-0000-4000-8000-000000000003', email: STRANGER, password: 'stranger-pass-1' };
-const sellerUpper: FakeUser = { id: '00000000-0000-4000-8000-000000000002', email: SELLER.toUpperCase(), password: 'seller-pass-1' };
+const sellerUpper: FakeUser = { id: SELLER_ID, email: SELLER.toUpperCase(), password: 'seller-pass-1' };
 
 let db: TestDb;
 let gt: FakeGoTrue;
@@ -43,6 +43,7 @@ function deps(jar: Jar): ViewerDeps {
   return {
     getClaims: () => verifiedClaims(client),
     lookup: (email) => allowedUserByEmail(db.app, email),
+    currentAccount: () => currentAccount(client),
     issuer: cfg.issuer,
     now: () => new Date(),
   };
@@ -75,13 +76,13 @@ describe('auth gate with a real session cookie', () => {
   it('owner from app.allowed_user is allowed', async (t) => {
     if (db.skip) t.skip();
     const jar = await signedInJar(owner);
-    expect(await resolveViewer(deps(jar))).toEqual({ kind: 'allowed', email: OWNER, role: 'owner' });
+    expect(await resolveViewer(deps(jar))).toEqual({ kind: 'allowed', email: OWNER, role: 'owner', userId: expect.any(String) });
   });
 
   it('e-mail is matched case-insensitively', async (t) => {
     if (db.skip) t.skip();
     const jar = await signedInJar(sellerUpper);
-    expect(await resolveViewer(deps(jar))).toEqual({ kind: 'allowed', email: SELLER, role: 'seller' });
+    expect(await resolveViewer(deps(jar))).toEqual({ kind: 'allowed', email: SELLER, role: 'seller', userId: expect.any(String) });
   });
 
   it('a signed-in user outside app.allowed_user is forbidden', async (t) => {
@@ -148,6 +149,49 @@ describe('auth gate with a real session cookie', () => {
   });
 });
 
+describe('auth gate: the e-mail of the list is not enough, the account must be the current one', () => {
+  // An unexpired, rightly signed session of an account that is gone; its e-mail was given to a new one.
+  const deleted: FakeUser = { id: '00000000-0000-4000-8000-0000000000dd', email: OWNER, password: '' };
+  const as = async (u: FakeUser): Promise<Jar> => {
+    const jar = new Jar();
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const session = { access_token: await gt.token(u), token_type: 'bearer', expires_in: 3600, expires_at: exp, refresh_token: 'x', user: { id: u.id, email: u.email } };
+    jar.store.set('sb-mpdash-auth-token', `base64-${Buffer.from(JSON.stringify(session)).toString('base64url')}`);
+    return jar;
+  };
+  const unbound = async (run: () => Promise<void>): Promise<void> => {
+    await db.admin`update app.allowed_user set auth_user_id = null where email = ${OWNER}`;
+    try {
+      await run();
+    } finally {
+      await db.admin`update app.allowed_user set auth_user_id = ${OWNER_ID}::uuid where email = ${OWNER}`;
+    }
+  };
+
+  it('a row with an account: a session of a deleted account with the same e-mail is forbidden', async (t) => {
+    if (db.skip) t.skip();
+    expect(await resolveViewer(deps(await as(owner)))).toMatchObject({ kind: 'allowed', userId: OWNER_ID });
+    expect(await resolveViewer(deps(await as(deleted)))).toEqual({ kind: 'forbidden', email: OWNER });
+  });
+
+  it('a row without an account (an older install): the current account stays signed in, the deleted one is forbidden', async (t) => {
+    if (db.skip) t.skip();
+    await unbound(async () => {
+      expect(await resolveViewer(deps(await as(owner)))).toMatchObject({ kind: 'allowed', userId: OWNER_ID });
+      expect(await resolveViewer(deps(await as(deleted)))).toEqual({ kind: 'forbidden', email: OWNER });
+    });
+  });
+
+  it('a row without an account: forbidden after the account gave the e-mail away, and while GoTrue does not answer', async (t) => {
+    if (db.skip) t.skip();
+    await unbound(async () => {
+      const d = deps(await as(owner));
+      expect(await resolveViewer({ ...d, currentAccount: async () => ({ id: OWNER_ID, email: 'new@test.invalid' }) })).toEqual({ kind: 'forbidden', email: OWNER });
+      expect(await resolveViewer({ ...d, currentAccount: async () => null })).toEqual({ kind: 'forbidden', email: OWNER });
+    });
+  });
+});
+
 describe('safeNextPath', () => {
   it.each([
     ['/products?period=day', '/products?period=day'],
@@ -157,7 +201,7 @@ describe('safeNextPath', () => {
     ['/\\evil.example', '/'],
     ['javascript:alert(1)', '/'],
     ['/ok\n', '/'],
-    // Normalisation turns these into protocol-relative //evil.example (review finding).
+    // Normalisation turns these into protocol-relative //evil.example.
     ['/.//evil.example', '/'],
     ['/a/..//evil.example', '/'],
     ['/%2e//evil.example', '/'],

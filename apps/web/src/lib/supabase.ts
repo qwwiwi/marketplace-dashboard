@@ -3,6 +3,7 @@
 import { createServerClient } from '@supabase/ssr';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
+import type { Account } from './auth.ts';
 import type { AuthConfig } from './env.ts';
 
 export interface CookieJar {
@@ -42,4 +43,11 @@ export async function verifiedClaims(client: SupabaseClient): Promise<unknown> {
   const { data, error } = await client.auth.getClaims();
   if (error || !data) return null;
   return data.claims;
+}
+
+/** The account of the session as GoTrue has it now; null if it is gone or GoTrue does not answer. */
+export async function currentAccount(client: SupabaseClient): Promise<Account | null> {
+  const { data, error } = await client.auth.getUser();
+  if (error || !data.user.email) return null;
+  return { id: data.user.id, email: data.user.email };
 }

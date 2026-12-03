@@ -1,0 +1,14 @@
+{
+ "title": "Подключить устройство"
+}
+[href="/brand/icon-112.png"]
+[alt=""]
+<brand name>
+Вход CLI и AI-агентов
+[action="javascript:throw new Error(&#x27;React form unexpectedly submitted.&#x27;)"]
+Подключить устройство
+Введите 6-значный код, который показал терминал или ваш AI-агент.
+[value="lookup"]
+Код
+[placeholder="123 456" value="123456"]
+Продолжить

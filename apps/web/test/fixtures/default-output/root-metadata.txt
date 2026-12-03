@@ -1,0 +1,33 @@
+{
+ "title": {
+  "default": "<brand name>",
+  "template": "%s – <brand name>"
+ },
+ "description": "<brand description>",
+ "robots": {
+  "index": false,
+  "follow": false
+ },
+ "icons": {
+  "icon": [
+   {
+    "url": "/brand/icon-16.png",
+    "sizes": "16x16",
+    "type": "image/png"
+   },
+   {
+    "url": "/brand/icon-32.png",
+    "sizes": "32x32",
+    "type": "image/png"
+   }
+  ],
+  "apple": [
+   {
+    "url": "/brand/icon-180.png",
+    "sizes": "180x180",
+    "type": "image/png"
+   }
+  ]
+ },
+ "manifest": "/manifest.webmanifest"
+}

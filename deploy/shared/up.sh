@@ -14,18 +14,28 @@
 #   5. app image: tar sha256 checked, the tar must name exactly mpdash-app:<tag>, `docker load`
 #      must report exactly that, its id is recorded in state/images-owned; upstream images
 #      pulled; db-config seeded once from the image;
-#   6. db up -> existing database: pg_dump, trial restore into mpdash_restore_check with equal row
-#      counts in core / ops / app -> `worker migrate` -> role passwords -> all up; mcp stopped and
-#      removed when disabled; ids of the project recorded; stop flag read again (worker stopped);
+#   6. db up -> existing database: the running services listed (STOP if that fails, before any
+#      stop) and stopped, pg_dump, trial restore into mpdash_restore_check with equal row
+#      counts in our schemas -> `worker migrate` (a STOP up to here starts the stopped
+#      services of the previous version again, but only on an unchanged migration ledger: after a
+#      part of the files they stay stopped and the next commands are printed) -> role passwords ->
+#      all up; mcp stopped and removed when disabled; ids of the project recorded; stop flag read again (worker stopped);
 #   7. retention (app images only by recorded id, last 2 archives / dumps), disk watchdog cron
 #      file (cron must be active);
 #   8. the bot on its own (bounded wait, after the watchdog), then smoke.sh.
+# A second install on the host: MPDASH_INSTANCE=NAME MPDASH_PORT_BASE=PORT for the first run, then
+# remembered (lib.sh); MPDASH_DEMO=1 = no marketplace keys, no worker; MPDASH_MARKETPLACES=ozon (or wb) =
+# only that marketplace and its keys. A later change of the list: the line in stack.env, then this script –
+# it recreates every service that reads it, and bot-up.sh refuses until then. Nothing here restarts or stops
+# docker.service: mpdash-fw.sh runs daemon-reload, enable and start of its own oneshot unit.
 # Caddy is a separate step (caddy-add.sh), after this one passed.
 #
 # Usage: sudo deploy/shared/up.sh [--images /srv/mpdash/images/mpdash-app-<tag>.tar]
 #          [--web-domain cabinet.example.com --mcp-domain mcp.example.com]
 #   The domains are needed once: they are kept in stack.env (MPDASH_WEB_DOMAIN, MPDASH_MCP_DOMAIN).
 set -euo pipefail
+# The caller's stdin may be the rest of a block of commands (ssh HOST bash -s): nothing here may read it.
+exec </dev/null
 
 # shellcheck source=deploy/shared/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -43,7 +53,10 @@ pre_args=()
 [ -z "$images_tar" ] || pre_args=(--images "$images_tar")
 
 [ "$(id -u)" = "0" ] || die "run as root"
+[ -z "$MPDASH_MARKETPLACES_ERROR" ] || die "$MPDASH_MARKETPLACES_ERROR. Nothing changed"
 take_lock
+adopt_pending
+switch_pending up.sh
 
 # --- 0. refusals before anything changes ---------------------------------------------------------
 foreign="$(foreign_resources)"
@@ -57,11 +70,16 @@ if [ -s "$MPDASH_ENV_FILE" ]; then
   [ -n "$mcp_domain" ] || mcp_domain="$(grep -m1 '^MPDASH_MCP_DOMAIN=' "$MPDASH_ENV_FILE" | cut -d= -f2- || true)"
 fi
 require_domains "$web_domain" "$mcp_domain"
-[ ! -e "$MPDASH_WATCHDOG_FLAG" ] || die "the disk watchdog stopped ingestion ($(cat "$MPDASH_WATCHDOG_FLAG")) – free space, then remove $MPDASH_WATCHDOG_FLAG"
+[ ! -e "$MPDASH_WATCHDOG_FLAG" ] || die "the watchdog stopped this install: $(cat "$MPDASH_WATCHDOG_FLAG"). Repair that cause, remove $MPDASH_WATCHDOG_FLAG, then run up.sh again. Nothing changed"
 cron_check "nothing changed"
+# Until the directories, the record and our copy of the bot token below exist: of two installs at once
+# the second sees the first.
+host_lock
+conflicts="$(instance_conflicts "$web_domain" "$mcp_domain")"
+[ -z "$conflicts" ] || die "$conflicts – nothing changed"
 fw="$("$MPDASH_SHARED_DIR/mpdash-fw.sh" status 2>&1)" || die "mpdash-fw: $fw – nothing changed"
 unisolated="$(unisolated_networks)"
-[ -z "$unisolated" ] || die "networks of project $MPDASH_PROJECT not on a br-mpd* bridge (created before the fixed bridge names): $(tr '\n' ' ' <<<"$unisolated")– mpdash-fw would not cover them; rollback.sh, then up.sh. Nothing changed"
+[ -z "$unisolated" ] || die "networks of project $MPDASH_PROJECT not on a $MPDASH_BRIDGE_GLOB bridge (created before the fixed bridge names): $(tr '\n' ' ' <<<"$unisolated")– mpdash-fw would not cover them; rollback.sh, then up.sh. Nothing changed"
 
 # --- 1. preflight -----------------------------------------------------------------------------
 "${MPDASH_PREFLIGHT:-$MPDASH_SHARED_DIR/preflight.sh}" ${pre_args[@]+"${pre_args[@]}"} || die "preflight failed – nothing changed"
@@ -78,6 +96,28 @@ for d in "$MPDASH_ROOT" "$MPDASH_DATA_DIR" "$MPDASH_DATA_DIR/db" "$MPDASH_DATA_D
   if [ ! -d "$d" ]; then mkdir -m 700 "$d"; log "created $d"; fi
 done
 for d in "$MPDASH_ROOT" "$MPDASH_SECRETS_DIR" "$MPDASH_STATE_DIR" "$MPDASH_IMAGES_DIR" "$MPDASH_BACKUP_DIR"; do chown 0:0 "$d"; chmod 700 "$d"; done
+# put_secret NAME – fix owner / mode of an existing secret file.
+put_secret() {
+  local p="$MPDASH_SECRETS_DIR/$1" uid
+  uid="$(mpdash_secret_uid "$1")"
+  [ -L "$p" ] && die "$p is a symlink"
+  chown "$uid:$uid" "$p"
+  chmod 600 "$p"
+}
+# copied_secret NAME SOURCE – a copy of the owner's file SOURCE for another reader uid (one file
+# cannot belong to two uids); kept in sync on every run.
+copied_secret() {
+  local p="$MPDASH_SECRETS_DIR/$1" src="$MPDASH_SECRETS_DIR/$2" tmp
+  [ -s "$src" ] && [ ! -L "$src" ] || die "owner secret $2 missing, empty or a symlink (docs/deploy-shared.md step 3)"
+  tmp="$(mktemp "$MPDASH_SECRETS_DIR/.$1.XXXXXX")"
+  cat "$src" >"$tmp"
+  if [ -f "$p" ] && cmp -s "$tmp" "$p"; then rm -f "$tmp"; else put_in_place "$tmp" "$p"; log "wrote $p"; fi
+}
+write_instance
+# The web app's copy of the bot token says which bot this install runs, until the next up.sh.
+copied_secret web-telegram-bot.token telegram-bot.token
+put_secret web-telegram-bot.token
+host_unlock
 
 # --- 3b. host isolation before any container of the project starts ---------------------------
 # MPDASH-FW in INPUT / PREROUTING for br-mpd* (IPv4, IPv6), recorded in state/fw-installed;
@@ -88,19 +128,13 @@ db_existed=0
 if db_exists; then db_existed=1; fi
 
 # --- 4. secrets ---------------------------------------------------------------------------
-# put_secret NAME – fix owner / mode of an existing secret file.
-put_secret() {
-  local p="$MPDASH_SECRETS_DIR/$1" uid
-  uid="$(mpdash_secret_uid "$1")"
-  [ -L "$p" ] && die "$p is a symlink"
-  chown "$uid:$uid" "$p"
-  chmod 600 "$p"
-}
 # new_secret NAME – random value, only if the file is missing or empty.
 new_secret() {
-  local p="$MPDASH_SECRETS_DIR/$1"
+  local p="$MPDASH_SECRETS_DIR/$1" tmp
   if [ -s "$p" ]; then return 0; fi
-  openssl rand -hex 32 >"$p"
+  tmp="$(mktemp "$MPDASH_SECRETS_DIR/.$1.XXXXXX")"
+  openssl rand -hex 32 >"$tmp"
+  put_in_place "$tmp" "$p"
   log "created $p"
 }
 # derived_secret NAME KEY – value of KEY from stack.env (kept in sync on every run).
@@ -108,16 +142,7 @@ derived_secret() {
   local p="$MPDASH_SECRETS_DIR/$1" tmp
   tmp="$(mktemp "$MPDASH_SECRETS_DIR/.$1.XXXXXX")"
   env_value "$2" >"$tmp"
-  if [ -f "$p" ] && cmp -s "$tmp" "$p"; then rm -f "$tmp"; else mv "$tmp" "$p"; log "wrote $p"; fi
-}
-# copied_secret NAME SOURCE – a copy of the owner's file SOURCE for another reader uid (one file
-# cannot belong to two uids); kept in sync on every run.
-copied_secret() {
-  local p="$MPDASH_SECRETS_DIR/$1" src="$MPDASH_SECRETS_DIR/$2" tmp
-  [ -s "$src" ] && [ ! -L "$src" ] || die "owner secret $2 missing, empty or a symlink (docs/deploy-shared.md step 3)"
-  tmp="$(mktemp "$MPDASH_SECRETS_DIR/.$1.XXXXXX")"
-  cat "$src" >"$tmp"
-  if [ -f "$p" ] && cmp -s "$tmp" "$p"; then rm -f "$tmp"; else mv "$tmp" "$p"; log "wrote $p"; fi
+  if [ -f "$p" ] && cmp -s "$tmp" "$p"; then rm -f "$tmp"; else put_in_place "$tmp" "$p"; log "wrote $p"; fi
 }
 
 if [ ! -s "$MPDASH_ENV_FILE" ]; then
@@ -141,29 +166,20 @@ if [ ! -s "$MPDASH_ENV_FILE" ]; then
       value="$(grep -m1 "^${key}=" "$gen" | cut -d= -f2- || true)"
       [ -n "$value" ] || die "generator returned no value for $key"
       printf '%s=%s\n' "$key" "$value" >>"$tmp"
+    elif [[ "$line" = MPDASH_MARKETPLACES=* ]]; then
+      echo "MPDASH_MARKETPLACES=$MPDASH_MARKETPLACES" >>"$tmp"
     else
       printf '%s\n' "$line" >>"$tmp"
     fi
   done <"$MPDASH_SHARED_DIR/env.example"
   chmod 600 "$tmp"
-  mv "$tmp" "$MPDASH_ENV_FILE"
+  put_in_place "$tmp" "$MPDASH_ENV_FILE"
   rm -f "$gen"
   trap - EXIT
   log "created $MPDASH_ENV_FILE (values not printed)"
 fi
 
-# set_env KEY VALUE – replace one line of stack.env (atomic, 0600).
-set_env() {
-  local tmp
-  tmp="$(mktemp "$MPDASH_SECRETS_DIR/.stack.env.XXXXXX")"
-  grep -v "^$1=" "$MPDASH_ENV_FILE" >"$tmp" || true
-  printf '%s=%s\n' "$1" "$2" >>"$tmp"
-  chmod 600 "$tmp"
-  mv "$tmp" "$MPDASH_ENV_FILE"
-}
-for pair in "MPDASH_WEB_DOMAIN=$web_domain" "MPDASH_MCP_DOMAIN=$mcp_domain"; do
-  grep -qxF "$pair" "$MPDASH_ENV_FILE" || set_env "${pair%%=*}" "${pair#*=}"
-done
+set_env_lines < <(printf '%s\n' "MPDASH_WEB_DOMAIN=$web_domain" "MPDASH_MCP_DOMAIN=$mcp_domain"; instance_env)
 # App image tag from the tar name mpdash-app-<tag>.tar, kept in stack.env.
 if [ -n "$images_tar" ]; then
   tag="$(basename "$images_tar")"
@@ -182,9 +198,8 @@ for role in "${MPDASH_LOGIN_ROLES[@]}"; do new_secret "db-$role.password"; done
 new_secret mcp-log.key
 derived_secret db-supabase_admin.password POSTGRES_PASSWORD
 derived_secret web-anon.key ANON_KEY
-# Login by Telegram in the web app: GoTrue admin key and the bot token (initData, login links).
+# Login by Telegram in the web app: GoTrue admin key (and the bot token, step 3).
 derived_secret web-service-role.key SERVICE_ROLE_KEY
-copied_secret web-telegram-bot.token telegram-bot.token
 for f in "${MPDASH_SECRET_FILES[@]}" "${MPDASH_OWNER_SECRETS[@]}"; do
   [ -s "$MPDASH_SECRETS_DIR/$f" ] || die "secret $f missing"
   put_secret "$f"
@@ -192,6 +207,7 @@ done
 log "secrets: ${#MPDASH_SECRET_FILES[@]} generated + ${#MPDASH_OWNER_SECRETS[@]} owner files, 0600, owners set"
 
 # --- 5. images ----------------------------------------------------------------------------
+host_lock
 if [ -n "$images_tar" ]; then
   want="$(awk '{print $1; exit}' "$images_tar.sha256")"
   got="$(sha256_file "$images_tar")"
@@ -200,10 +216,16 @@ if [ -n "$images_tar" ]; then
   # mpdash-app:<tag>, and `docker image load` must report exactly that.
   python3 -I "$MPDASH_SHARED_DIR/image-tar-check.py" "$images_tar" "mpdash-app:$tag" \
     || die "$images_tar does not hold exactly mpdash-app:$tag – not loaded"
-  out="$(docker image load -i "$images_tar")"
-  { [ "$(grep -c . <<<"$out")" = 1 ] && grep -qxF "Loaded image: mpdash-app:$tag" <<<"$out"; } \
-    || die "docker image load reported '$out', want exactly 'Loaded image: mpdash-app:$tag'"
-  log "loaded $images_tar (sha256 ok, only mpdash-app:$tag)"
+  # A tag is one commit. Loading it again would move the tag of an instance that runs it to another id.
+  used_by="$(tag_used_by "$tag")"
+  if [ -n "$used_by" ] && docker image inspect "mpdash-app:$tag" >/dev/null 2>&1; then
+    log "mpdash-app:$tag is loaded and used by instance '$used_by' – the same image is used, nothing loaded"
+  else
+    out="$(docker image load -i "$images_tar")"
+    { [ "$(grep -c . <<<"$out")" = 1 ] && grep -qxF "Loaded image: mpdash-app:$tag" <<<"$out"; } \
+      || die "docker image load reported '$out', want exactly 'Loaded image: mpdash-app:$tag'"
+    log "loaded $images_tar (sha256 ok, only mpdash-app:$tag)"
+  fi
 fi
 docker image inspect "mpdash-app:$tag" >/dev/null 2>&1 || die "image mpdash-app:$tag not loaded"
 # Image ids this script loaded, oldest first: the only images retention may ever remove.
@@ -213,6 +235,7 @@ if [ -n "$images_tar" ]; then
   { if [ -f "$images_owned" ]; then grep -vxF "$cur_id" "$images_owned" || true; fi; echo "$cur_id"; } >"$images_owned.tmp"
   mv -f "$images_owned.tmp" "$images_owned"
 fi
+host_unlock
 compose pull --quiet db auth rest api-gw
 
 # db-config = the image's /etc/postgresql-custom: postgresql.conf includes its files and
@@ -222,41 +245,58 @@ cfg="$MPDASH_DATA_DIR/db-config"
 if [ -z "$(ls -A "$cfg")" ]; then
   db_image="$(awk '$1 == "image:" && $2 ~ /^supabase\/postgres:/ {print $2; exit}' "$MPDASH_COMPOSE_FILE")"
   [ -n "$db_image" ] || die "no supabase/postgres image in $MPDASH_COMPOSE_FILE"
+  # Into a directory of its own and then renamed: a killed copy must not pass for a seeded one.
+  rm -rf -- "$cfg.new"
+  mkdir -m 700 "$cfg.new"
   docker run --rm --network none --log-driver none --entrypoint tar "$db_image" -C /etc/postgresql-custom -cf - . \
-    | tar -C "$cfg" --numeric-owner -xpf -
-  [ -f "$cfg/supautils.conf" ] && [ -f "$cfg/read-replica.conf" ] && [ -d "$cfg/conf.d" ] \
+    | tar -C "$cfg.new" --numeric-owner -xpf -
+  [ -f "$cfg.new/supautils.conf" ] && [ -f "$cfg.new/read-replica.conf" ] && [ -d "$cfg.new/conf.d" ] \
     || die "seeding $cfg from $db_image failed (supautils.conf / read-replica.conf / conf.d missing)"
+  rmdir "$cfg"
+  mv "$cfg.new" "$cfg"
   log "seeded $cfg from $db_image"
 fi
 
 # --- 6. database, backup, migrations, role passwords, everything --------------------------------
 # From here the project has containers and networks: record their ids on any exit.
-trap 'record_resources' EXIT
+begin_docker
 compose up -d --wait db
 
 # psql_on DB ARGS... – psql as supabase_admin on database DB of the db container, no stdin.
 psql_on() { compose exec -T db psql -X -q -v ON_ERROR_STOP=1 -h localhost -U supabase_admin -d "$1" "${@:2}" </dev/null; }
-# row_counts DB – "schema.table count" of every table in core / ops / app, sorted (exact count(*)).
+# row_counts DB – "schema.table count" of every table in our schemas, sorted (exact count(*)).
 row_counts() {
   psql_on "$1" -At -c "select format('%s.%s %s', n.nspname, c.relname,
       (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', n.nspname, c.relname), false, true, '')))[1]::text)
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
-    where c.relkind in ('r', 'p') and n.nspname in ('core', 'ops', 'app') order by 1"
+    where c.relkind in ('r', 'p') and n.nspname in ('raw', 'core', 'mart', 'app', 'ops') order by 1"
 }
 MPDASH_RESTORE_DB=mpdash_restore_check
 scratch_drop() { psql_on postgres -c "drop database if exists $MPDASH_RESTORE_DB with (force)"; }
 
+# new_dump_name – a dump path nobody uses: the UTC second, then _02, _03 … while a dump or a part of
+# one with that name exists. Creating NAME.part reserves it. The names sort by age (LC_ALL=C).
+new_dump_name() {
+  local base n f
+  base="$MPDASH_BACKUP_DIR/pre-migrate-$(date -u +%Y%m%dT%H%M%SZ)" || return 1
+  for n in "" _0{2..9} _{10..99}; do
+    f="$base$n.dump"
+    if [ ! -e "$f" ] && ( set -o noclobber; : >"$f.part" ) 2>/dev/null; then printf '%s\n' "$f"; return 0; fi
+  done
+  return 1
+}
+
 # backup_db – verified pg_dump before migrations touch an existing database: the dump is restored
 # into the scratch database mpdash_restore_check (same container) and the row counts of every
-# table in core / ops / app must equal the live ones; the scratch database is dropped after.
+# table in raw / core / mart / app / ops must equal the live ones; the scratch database is dropped after.
 backup_db() {
-  local f part list db_kb free_kb old live scratch errs
+  local f part list db_kb free_kb old keep live scratch errs
   db_kb="$(du -sk "$MPDASH_DATA_DIR/db" | awk '{print $1}')"
   free_kb="$(df -Pk "$MPDASH_BACKUP_DIR" | awk 'NR == 2 {print $4}')"
   # The dump and the scratch copy of the database, each at most the size of the cluster.
   [ "$free_kb" -gt $(( 2 * db_kb + MPDASH_WATCHDOG_MIN_FREE_GB * 1048576 )) ] \
     || die "not enough space for a dump and a scratch restore of the database (2 × ${db_kb} KiB) – migrations NOT run"
-  f="$MPDASH_BACKUP_DIR/pre-migrate-$(date -u +%Y%m%dT%H%M%SZ).dump"
+  f="$(new_dump_name)" || die "cannot create a new dump file in $MPDASH_BACKUP_DIR – migrations NOT run"
   part="$f.part" list="$f.list" live="$f.counts-live" scratch="$f.counts-restored" errs="$f.restore-errors"
   compose exec -T db pg_dump -h localhost -U supabase_admin -d postgres -Fc >"$part" || die "pg_dump failed – migrations NOT run"
   [ -s "$part" ] || die "pg_dump wrote nothing – migrations NOT run"
@@ -274,29 +314,144 @@ backup_db() {
   row_counts "$MPDASH_RESTORE_DB" >"$scratch" || { scratch_drop || true; die "cannot count the rows of $MPDASH_RESTORE_DB – migrations NOT run"; }
   scratch_drop || log "drop of $MPDASH_RESTORE_DB failed – drop it by hand: drop database $MPDASH_RESTORE_DB"
   if [ ! -s "$live" ] || ! cmp -s "$live" "$scratch"; then
-    log "trial restore differs from the live database (core / ops / app, '<' live, '>' restored):"
+    log "trial restore differs from the live database (raw / core / mart / app / ops, '<' live, '>' restored):"
     diff "$live" "$scratch" | grep '^[<>]' >&2 || true
     rm -f "$part"
     die "the dump does not restore to the same rows – migrations NOT run; nothing migrated, the live database is unchanged"
   fi
-  log "trial restore into $MPDASH_RESTORE_DB: $(grep -c . "$live") tables in core / ops / app, same row counts; scratch dropped"
+  log "trial restore into $MPDASH_RESTORE_DB: $(grep -c . "$live") tables in raw / core / mart / app / ops, same row counts; scratch dropped"
   rm -f "$live" "$scratch"
   [ -s "$errs" ] || rm -f "$errs"
-  mv "$part" "$f"
+  # ln, not mv: an existing dump is never replaced.
+  ln "$part" "$f" || die "cannot publish the dump as $f – migrations NOT run"
+  rm -f "$part"
   sha256sum "$f" >"$f.sha256"
-  find "$MPDASH_BACKUP_DIR" -maxdepth 1 -type f -name 'pre-migrate-*.dump' | sort -r | tail -n +3 | while IFS= read -r old; do
+  run_dump="$f"
+  # The dump of this run stays, and that of an incomplete migration until the migrations are through.
+  keep="$(incomplete dump)"
+  find "$MPDASH_BACKUP_DIR" -maxdepth 1 -type f -name 'pre-migrate-*.dump' | LC_ALL=C sort -r | tail -n +3 | while IFS= read -r old; do
+    if [ "$old" = "$keep" ] || [ "$old" = "$f" ]; then continue; fi
     rm -f -- "$old" "$old.sha256" "$old.restore-errors"
   done
   log "backup: $f (verified by a trial restore; restore: docs/deploy-shared.md)"
 }
+# ledger – "version sha256" of every applied migration file (ops.schema_migration); nothing for a
+# database without the table; fails if it cannot be read.
+ledger() {
+  local has
+  has="$(psql_on postgres -At -c "select to_regclass('ops.schema_migration') is not null")" || return 1
+  case "$has" in
+    t) psql_on postgres -At -c "select version || ' ' || checksum from ops.schema_migration order by 1" ;;
+    f) : ;;
+    *) return 1 ;;
+  esac
+}
+# no_migration_yet – the ledger has no entry AND none of our schemas has a table. Both queries must
+# answer: if one fails, the database counts as one with data.
+no_migration_yet() {
+  local applied tables
+  applied="$(ledger)" && [ -z "$applied" ] && tables="$(row_counts postgres)" && [ -z "$tables" ]
+}
+# state/migrate-incomplete – an earlier run changed the database and did not finish: the dump made
+# before it, the services it stopped and the ledger they ran on ("key value" lines).
+MPDASH_INCOMPLETE="$MPDASH_STATE_DIR/migrate-incomplete"
+incomplete() { if [ -f "$MPDASH_INCOMPLETE" ]; then sed -n "s/^$1 //p" "$MPDASH_INCOMPLETE"; fi; }
+ledger_line() { tr '\n' '|' <<<"$ledger_before"; }
+
+# restart_previous – on a STOP in the dump gate or in `worker migrate` the services of the previous
+# version that ran before the deploy start again instead of staying stopped. A migration file is
+# one transaction, but the files before the failed one stay applied: the previous version starts
+# only if the ledger is the one it ran on, else hold_stopped.
+previous_running="" run_dump="" ledger_before="" migrating=0
+default_services="worker api web"
+if [ "$MPDASH_DEMO" = 1 ]; then default_services="api web"; fi   # compose has no worker to start
+migrate_out="$MPDASH_STATE_DIR/migrate.log"
+restart_previous() {
+  local after="" applied="" failed="" v
+  if [ "$migrating" -eq 1 ]; then
+    if ! after="$(ledger)"; then
+      hold_stopped "the migration ledger cannot be read after the failure – which files were applied is unknown"
+      return 0
+    fi
+    applied="$(comm -13 <(sort <<<"$ledger_before") <(sort <<<"$after") | awk 'NF {print $1}' | tr '\n' ' ')"
+    # The last file the worker started that is not in the ledger.
+    v="$(sed -nE 's/.*"event":"migrate\.apply","version":"([0-9a-z_.]+)".*/\1/p' "$migrate_out" | tail -n 1)" || v=""
+    if [ -n "$v" ] && ! grep -qF "$v " <<<"$after"; then failed="$v"; fi
+    if [ "$after" != "$ledger_before" ]; then
+      hold_stopped "the database is CHANGED: a part of the migrations is applied" "${applied% }" "$failed"
+      return 0
+    fi
+    log "migrations: ledger unchanged, nothing applied; failed: ${failed:-unknown, see the output above}"
+  fi
+  if [ -f "$MPDASH_INCOMPLETE" ]; then
+    hold_stopped "an earlier run applied a part of the migrations and they are still not complete" "" "$failed"
+    return 0
+  fi
+  [ -n "$previous_running" ] || return 0
+  # shellcheck disable=SC2086 # one service name per word
+  if compose --profile mcp start $previous_running; then
+    log "migrations not applied – services of the previous version started again: $previous_running"
+  else
+    log "restart of the previous version failed – start them by hand: compose --profile mcp start $previous_running"
+  fi
+}
+# hold_stopped REASON [APPLIED FAILED] – worker, api, mcp and web read the changed tables: they stay
+# stopped. Records the dump to go back to (the first one, not that of a rerun), prints what to do.
+hold_stopped() {
+  local dump services dc
+  if [ ! -f "$MPDASH_INCOMPLETE" ]; then
+    printf 'dump %s\nservices %s\nledger %s\n' "$run_dump" "${previous_running% }" "$(ledger_line)" >"$MPDASH_INCOMPLETE" \
+      || log "cannot write $MPDASH_INCOMPLETE – keep $run_dump by hand"
+  fi
+  dump="$(incomplete dump)" services="$(incomplete services)"
+  dump="${dump:-$run_dump}" services="${services:-$default_services}"
+  dc="docker compose -p $MPDASH_PROJECT -f $MPDASH_COMPOSE_FILE --env-file $MPDASH_ENV_FILE"
+  log "$1"
+  [ -z "${2:-}" ] || log "applied: $2"
+  [ -z "${3:-}" ] || log "failed: $3"
+  log "$services of the previous version stay stopped: they must not run on this database"
+  cat >&2 <<NEXT
+Next, one of the two (docs/deploy-shared.md, step 12):
+ 1. Repair the cause (the error is above and in $migrate_out) and rerun; applied files are skipped:
+      $MPDASH_SHARED_DIR/up.sh${images_tar:+ --images $images_tar}
+ 2. Go back to the previous version: restore the dump made before the migrations, then start the
+    stopped services. The whole restore is one transaction and begins only when its SQL is
+    complete: on any error the database stays as it is now and nothing starts; repeat the command
+    after the repair. Changes made after the dump are lost.
+      { echo 'begin; drop schema if exists raw, core, mart, app, ops cascade;' \\
+          && $dc exec -T db pg_restore --clean --if-exists -f - <$dump && echo "commit; select 'restore complete';"; } >$dump.sql \\
+        && tail -n 9 $dump.sql | grep -q '^-- PostgreSQL database dump complete' \\
+        && $dc --profile mcp stop worker api mcp web auth rest \\
+        && $dc exec -T db psql -X -q -v ON_ERROR_STOP=1 -h localhost -U supabase_admin -d postgres -f - <$dump.sql | grep -q 'restore complete' \\
+        && rm $dump.sql $MPDASH_INCOMPLETE \\
+        && $dc --profile mcp start auth rest $services
+NEXT
+}
+if [ "$db_existed" -eq 1 ] && no_migration_yet; then
+  log "no migration applied yet (a first start that was cut off) – nothing to back up, it goes on"
+  db_existed=0
+fi
 if [ "$db_existed" -eq 1 ]; then
   # The writers of the previous version stop first: the live row counts must stay those of the
   # dump until the trial restore is compared (they start again with `compose up` below).
+  # Without this list a later STOP could not start them again: no list, nothing is stopped.
+  previous_running="$(compose --profile mcp ps --services --status running worker api mcp web | awk 'NF' | tr '\n' ' ')" \
+    || die "cannot list the running services (compose ps) – nothing stopped, migrations NOT run; check docker, then rerun"
+  trap 'restart_previous; record_resources' EXIT
   compose --profile mcp stop worker api mcp web
-  log "worker, api, mcp, web of the previous version stopped for the dump (on a STOP they stay stopped: compose --profile mcp start)"
+  log "worker, api, mcp, web of the previous version stopped for the dump (on a STOP they start again if no migration was applied)"
+  ledger_before="$(ledger)" || die "cannot read the migration ledger (ops.schema_migration) – migrations NOT run"
+  # The operator restored the dump: the database is the one of the previous version again.
+  if [ -f "$MPDASH_INCOMPLETE" ] && [ "$(incomplete ledger)" = "$(ledger_line)" ]; then rm -f "$MPDASH_INCOMPLETE"; fi
   backup_db
+  : >"$migrate_out"
+  migrating=1
 fi
-compose run --rm -T migrate
+compose run --rm -T migrate | tee "$migrate_out"
+# Migrations applied: the previous version must not start on the new schema.
+previous_running="" migrating=0
+trap 'record_resources' EXIT
+rm -f "$MPDASH_INCOMPLETE"
 log "migrations applied (worker migrate)"
 # `aud` of MCP tokens (migration 0021) = MPDASH_MCP_RESOURCE of the mcp service in compose.yml.
 psql_admin -v resource="https://$mcp_domain/mcp" <<'SQL'
@@ -346,13 +501,22 @@ else
   compose --profile mcp rm --stop --force mcp
   log "MPDASH_MCP_ALLOWED_USERS empty – mcp stopped and removed (docs/deploy-shared.md step 9)"
 fi
+if [ "$MPDASH_DEMO" = 1 ]; then
+  # Compose makes none (MPDASH_WORKER_REPLICAS=0); one that is there all the same would write marketplace
+  # data into the demo database.
+  compose rm --stop --force worker
+  log "demo: no worker, no marketplace keys (real data: leave-demo.sh)"
+fi
+# state/instance says which marketplaces the services run with; while they are recreated with another
+# list, the bot last: none (marketplaces_pending).
+if [ -n "$(marketplaces_pending)" ]; then MPDASH_DEPLOYED_MARKETPLACES=changing; write_instance; fi
 compose ${profiles[@]+"${profiles[@]}"} up -d --wait --remove-orphans "${services[@]}"
 log "compose project $MPDASH_PROJECT up"
 record_resources
 unisolated="$(unisolated_networks)"
 if [ -n "$unisolated" ]; then
   compose --profile mcp stop || log "compose stop failed – stop the project by hand NOW"
-  die "networks not on a br-mpd* bridge: $(tr '\n' ' ' <<<"$unisolated")– mpdash-fw does not cover them; project stopped"
+  die "networks not on a $MPDASH_BRIDGE_GLOB bridge: $(tr '\n' ' ' <<<"$unisolated")– mpdash-fw does not cover them; project stopped"
 fi
 trap - EXIT
 log "recorded $(grep -c . "$MPDASH_OWNED_FILE" || true) containers / networks in $MPDASH_OWNED_FILE"
@@ -367,6 +531,8 @@ fi
 # --- 7. retention, disk watchdog, smoke ------------------------------------------------------
 # Images: only ids recorded in images-owned (never by tag); the current one and the newest other
 # recorded one stay. `docker image rm ID` without -f refuses an id that has other tags or is in use.
+# An image another instance recorded is left to that one.
+host_lock
 if [ -f "$images_owned" ]; then
   prev_id="$(grep -vxF "$cur_id" "$images_owned" | tail -n 1 || true)"
   : >"$images_owned.tmp"
@@ -374,10 +540,13 @@ if [ -f "$images_owned" ]; then
     [ -n "$id" ] || continue
     if [ "$id" = "$cur_id" ] || [ "$id" = "$prev_id" ]; then echo "$id" >>"$images_owned.tmp"; continue; fi
     if ! docker image inspect "$id" >/dev/null 2>&1; then log "recorded image $id no longer exists – forgotten"; continue; fi
+    used_by="$(image_recorded_by "$id")"
+    if [ -n "$used_by" ]; then log "old image $id is also recorded by instance '$used_by' – left to it"; continue; fi
     if docker image rm "$id" >/dev/null 2>&1; then log "removed old image $id"; else log "image $id in use or tagged elsewhere – kept"; echo "$id" >>"$images_owned.tmp"; fi
   done <"$images_owned"
   mv -f "$images_owned.tmp" "$images_owned"
 fi
+host_unlock
 # Archives in /srv/mpdash/images: the two newest.
 find "$MPDASH_IMAGES_DIR" -maxdepth 1 -type f -name 'mpdash-app-*.tar' -exec ls -t {} + 2>/dev/null | tail -n +3 | while IFS= read -r old; do
   rm -f -- "$old" "$old.sha256"
@@ -385,15 +554,18 @@ find "$MPDASH_IMAGES_DIR" -maxdepth 1 -type f -name 'mpdash-app-*.tar' -exec ls 
 done
 
 cron_new="$MPDASH_STATE_DIR/cron.new"
+# cron starts with an empty environment; the file of the install without a name stays as it was.
+cron_instance=""
+if [ "$MPDASH_INSTANCE" != mpdash ]; then cron_instance=$'\n'"MPDASH_INSTANCE=$MPDASH_INSTANCE"; fi
 cat >"$cron_new" <<CRON
-# mpdash disk watchdog (deploy/shared/watchdog.sh): stops the worker when /srv/mpdash holds more
+# mpdash disk watchdog (deploy/shared/watchdog.sh): stops the worker when $(instance_root "$MPDASH_INSTANCE") holds more
 # than ${MPDASH_WATCHDOG_MAX_ROOT_GB} GiB or the host has less than ${MPDASH_WATCHDOG_MIN_FREE_GB} GiB free. Written by up.sh, removed by rollback.sh.
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-HOME=/root
+HOME=/root$cron_instance
 */5 * * * * root $MPDASH_SHARED_DIR/watchdog.sh >/dev/null 2>&1
 CRON
-if [ -e "$MPDASH_CRON_FILE" ] && ! { [ -f "$MPDASH_STATE_DIR/cron-installed" ] && [ "$(sha256_file "$MPDASH_CRON_FILE")" = "$(cat "$MPDASH_STATE_DIR/cron-installed")" ]; }; then
+if [ -e "$MPDASH_CRON_FILE" ] && ! file_ours "$MPDASH_CRON_FILE" "$MPDASH_STATE_DIR/cron-installed"; then
   rm -f "$cron_new"
   die "$MPDASH_CRON_FILE exists and is not ours – watchdog NOT installed (the stack is up; check by hand)"
 fi
@@ -401,17 +573,22 @@ cron_check "watchdog NOT installed (the stack is up; start cron by hand, then re
 if cmp -s "$cron_new" "$MPDASH_CRON_FILE"; then
   rm -f "$cron_new"
 else
-  chmod 644 "$cron_new"
-  mv -f "$cron_new" "$MPDASH_CRON_FILE"
-  sha256_file "$MPDASH_CRON_FILE" >"$MPDASH_STATE_DIR/cron-installed"
+  publish_file "$cron_new" "$MPDASH_CRON_FILE" "$MPDASH_STATE_DIR/cron-installed"
   log "watchdog cron file written: $MPDASH_CRON_FILE"
 fi
 
 # The bot starts last: its health depends on Telegram (token, network, a second poller), and its
 # failure must not leave the stack without the disk watchdog. smoke.sh then reports it.
-trap 'record_resources' EXIT
-compose up -d --wait --wait-timeout "$MPDASH_BOT_WAIT_SECONDS" bot \
-  || log "bot did not become healthy – the rest of the stack is up; docs/deploy-shared.md, «Бот», then bot-up.sh"
+begin_docker
+if compose up -d --wait --wait-timeout "$MPDASH_BOT_WAIT_SECONDS" bot; then
+  MPDASH_DEPLOYED_MARKETPLACES="$MPDASH_MARKETPLACES"
+  write_instance
+else
+  # bot-up.sh refuses while a change of the marketplaces is not finished.
+  next=bot-up.sh
+  if [ -n "$(marketplaces_pending)" ]; then next="$MPDASH_SHARED_DIR/up.sh"; fi
+  log "bot did not become healthy – the rest of the stack is up; docs/deploy-shared.md, «Бот», then $next"
+fi
 record_resources
 trap - EXIT
 

@@ -37,6 +37,11 @@ describe('brand.json', () => {
     expect(own.bot.greeting).toBe('Лавка! Лавка?');
   });
 
+  it('{marketplaces} in the description and the bot texts becomes the marketplaces of the installation', () => {
+    const own = parseBrand({ ...raw(), description: 'Продажи {marketplaces}', bot: { ...raw().bot, greeting: 'Аналитика {marketplaces}' } });
+    expect([own.description, own.bot.greeting]).toEqual(['Продажи Wildberries и Ozon', 'Аналитика Wildberries и Ozon']);
+  });
+
   it('every icon exists with its size', () => {
     for (const size of ICON_SIZES) {
       const png = file(`apps/web/public/brand/icon-${size}.png`);
@@ -47,7 +52,7 @@ describe('brand.json', () => {
 
   it('the colours reach the CSS variables', () => {
     expect(brandCss({ background: '#fafafa', accent: '#123456', chart1: '#111111', chart2: '#222222' })).toBe(
-      'html:root{--bg:#fafafa;--ink:#123456;--series-1:#111111;--series-2:#222222}',
+      'html:root{--bg:#fafafa;--accent:#123456;--series-1:#111111;--series-2:#222222}',
     );
   });
 });

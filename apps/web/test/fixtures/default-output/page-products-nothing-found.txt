@@ -1,0 +1,67 @@
+{
+ "title": "Товары"
+}
+Товары
+[title="Период (дни по МСК): 28.10.2026 – 26.11.2026. Сравнение с 28.09.2026 – 27.10.2026. Суммы заказов – по предельной цене, выкупы – по цене покупателя."]
+[href="/products?compare=false&amp;q=no+such+product"]
+Сравнение
+[aria-label="Период"]
+[href="/products?period=week&amp;q=no+such+product"]
+Неделя
+[href="/products?q=no+such+product"]
+30 дней
+[href="/products?period=90d&amp;q=no+such+product"]
+90 дней
+Даты
+[action="/products"]
+Все
+[aria-label="Маркетплейс"]
+[value="all"]
+Все
+[value="wb"]
+WB
+[value="ozon"]
+Ozon
+[aria-label="Поиск" placeholder="Название, артикул или ID" value="no such product"]
+Найти
+[aria-label="Сортировка: Заказы, ₽, по убыванию"]
+[href="/products"]
+Сбросить
+История данных: WB – с 13.11, Ozon – с 13.11. Раньше данных нет, суммы за период неполные.
+Без сравнения: прошлый период начинается раньше данных (WB – история с 13.11, Ozon – история с 13.11).
+[aria-label="Товары"]
+[href="/products?q=no+such+product&amp;sort=title&amp;order=asc"]
+Товар
+[href="/products?q=no+such+product&amp;sort=orders_sum&amp;order=asc"]
+Заказы, ₽ ↓
+[href="/products?q=no+such+product&amp;sort=orders_qty&amp;order=desc"]
+Заказы, шт
+[href="/products?q=no+such+product&amp;sort=buyouts_sum&amp;order=desc"]
+Выкупы, ₽
+[href="/products?q=no+such+product&amp;sort=buyouts_qty&amp;order=desc"]
+Выкупы, шт
+[href="/products?q=no+such+product&amp;sort=buyout_rate&amp;order=desc"]
+Выкуп
+[href="/products?q=no+such+product&amp;sort=ad_spend&amp;order=desc"]
+Реклама
+[href="/products?q=no+such+product&amp;sort=drr&amp;order=desc"]
+ДРР
+[href="/products?q=no+such+product&amp;sort=commission&amp;order=desc"]
+Комиссия
+[href="/products?q=no+such+product&amp;sort=logistics&amp;order=desc"]
+Логистика
+[href="/products?q=no+such+product&amp;sort=payout&amp;order=desc"]
+К перечислению
+[href="/products?q=no+such+product&amp;sort=cogs&amp;order=desc"]
+Себестоимость
+[href="/products?q=no+such+product&amp;sort=margin&amp;order=desc"]
+Маржа
+[href="/products?q=no+such+product&amp;sort=margin_pct&amp;order=desc"]
+Маржа, %
+[href="/products?q=no+such+product&amp;sort=stock_available&amp;order=desc"]
+Остаток
+[href="/products?q=no+such+product&amp;sort=days_of_stock&amp;order=desc"]
+Дней до нуля
+Заказы, изм.
+Ничего не найдено.
+Показано 0 из 0

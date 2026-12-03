@@ -6,10 +6,19 @@
   "engines": {
     "node": ">=22.18"
   },
+  "imports": {
+    "#marketplaces-setting": {
+      "browser": "./src/marketplaces-setting.browser.ts",
+      "default": "./src/marketplaces-setting.ts"
+    }
+  },
   "exports": {
     ".": "./src/index.ts",
     "./brand": "./src/brand.ts",
     "./edge": "./src/edge.ts",
+    "./marketplaces": "./src/marketplaces.ts",
+    "./net": "./src/net.ts",
+    "./unpriced": "./src/unpriced.ts",
     "./login-link": "./src/login-link.ts"
   },
   "dependencies": {

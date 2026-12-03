@@ -13,3 +13,7 @@ scripts
 **/secrets
 **/*.key
 **/*.pem
+# Tests and their helpers are not part of the image, but the type check of the web build would read them.
+apps/*/test
+apps/*/e2e
+apps/*/eval

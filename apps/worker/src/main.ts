@@ -4,18 +4,22 @@
 //   worker backfill <source> <job> --from D [--to D] [--run]
 //   worker migrate [--reapply]
 //   worker check-keys
+//   worker ingest                                one look at the collector's data (MPDASH_OZON_SOURCE=ingest)
 // Output: JSON log lines only (src/log.ts). Exit code 1 on an error status.
 import { parseArgs } from 'node:util';
 
+import { hasMarketplace } from '../../../packages/queries/src/marketplaces.ts';
 import { enqueueBackfill, resetStaleBackfill, runNextBackfill } from './backfill.ts';
 import { loadConfig, readSecret, readSecretVar } from './config.ts';
 import { connect, ensureAccount } from './db/index.ts';
 import { toWorkerError } from './errors.ts';
+import { ensureNoOtherCabinet } from './ingest/cabinet.ts';
+import { Ingest, ingestDeps } from './ingest/loop.ts';
 import { checkWbKey } from './jobs/ops.ts';
 import type { JobParams, Mode } from './jobs/types.ts';
 import { log } from './log.ts';
 import { migrate } from './migrate.ts';
-import { JOBS, runJob, type WorkerDeps } from './runner.ts';
+import { JOBS, failStaleRuns, ownJob, runJob, type WorkerDeps } from './runner.ts';
 import { Scheduler, loadScheduleFile } from './scheduler.ts';
 import { realClock } from './sources/http.ts';
 import {
@@ -49,10 +53,15 @@ async function main(argv: string[]): Promise<number> {
     },
   });
   const [cmd, ...rest] = positionals;
-  if (!cmd || !['run', 'job', 'backfill', 'migrate', 'check-keys'].includes(cmd)) return usage();
+  if (!cmd || !['run', 'job', 'backfill', 'migrate', 'check-keys', 'ingest'].includes(cmd)) return usage();
   if (cmd === 'job' && !JOBS.has(rest[0] ?? '')) return usage();
-  if (cmd === 'backfill' && !JOBS.has(rest[1] ?? '')) return usage();
+  // The job exists in this installation and the source is its own.
+  if (cmd === 'backfill' && (!rest[0] || JOBS.get(rest[1] ?? '')?.source !== rest[0])) return usage();
   const cfg = loadConfig();
+  const ozonIngest = hasMarketplace('ozon') && cfg.MPDASH_OZON_SOURCE === 'ingest';
+  if (cmd === 'ingest' && !ozonIngest) return usage();
+  // In that mode nothing here may ask Ozon: its jobs run on the collector's data only.
+  if ((cmd === 'job' && !ownJob({ ozonIngest }, rest[0] ?? '')) || (cmd === 'backfill' && !ownJob({ ozonIngest }, rest[1] ?? ''))) return usage();
 
   if (cmd === 'migrate') {
     const sql = connect({
@@ -80,11 +89,11 @@ async function main(argv: string[]): Promise<number> {
   });
   try {
     const now = (): Date => new Date();
-    if (cmd === 'check-keys') {
+    if (cmd === 'check-keys' && hasMarketplace('wb')) {
       const info = await checkWbKey({ sql, wbKeyFile: cfg.MPDASH_WB_KEY_FILE, now });
       return info.expiresAt && info.expiresAt.getTime() > Date.now() ? 0 : 1;
     }
-    const accountId = await ensureAccount(sql, 'wb', cfg.MPDASH_WB_ACCOUNT_NAME);
+    const accountId = hasMarketplace('wb') ? await ensureAccount(sql, 'wb', cfg.MPDASH_WB_ACCOUNT_NAME) : null;
     let key: string | null = null;
     let seller: OzonSellerCredentials | null = null;
     let perf: OzonPerfCredentials | null = null;
@@ -121,11 +130,9 @@ async function main(argv: string[]): Promise<number> {
         return perf;
       },
     });
-    const deps: WorkerDeps = {
+    const base: Omit<WorkerDeps, 'ozon' | 'ozonPerf'> = {
       sql,
       wb,
-      ozon,
-      ozonPerf,
       accountId,
       ozonAccountName: cfg.MPDASH_OZON_ACCOUNT_NAME,
       // Stable key of the Ozon cabinet: the Seller Client-Id, also for Performance jobs.
@@ -134,9 +141,24 @@ async function main(argv: string[]): Promise<number> {
       wbKeyFile: cfg.MPDASH_WB_KEY_FILE,
       jobTimeoutMs: cfg.MPDASH_JOB_TIMEOUT_MS,
     };
+    const deps: WorkerDeps = ozonIngest ? ingestDeps(base, cfg.MPDASH_OZON_ACCOUNT_KEY) : { ...base, ozon, ozonPerf };
+    const ingest = ozonIngest ? new Ingest(deps, cfg.MPDASH_OUTBOX_DIR) : null;
+    if (ingest) await ensureNoOtherCabinet(sql, cfg.MPDASH_OZON_ACCOUNT_KEY);
 
+    if (cmd === 'ingest' && ingest) {
+      while (await ingest.pass()) {
+        // until nothing is left to settle
+      }
+      return 0;
+    }
+    if (cmd === 'check-keys') {
+      // The collector has the key; its expiry comes with the data.
+      if (ozonIngest) return 0;
+      // Without WB the key with an expiry is the Ozon one; its check is a job.
+      return (await runJob(deps, 'ozon.key_expiry', 'manual')).status === 'error' ? 1 : 0;
+    }
     if (cmd === 'run') {
-      const scheduler = new Scheduler(deps, loadScheduleFile(cfg.MPDASH_SCHEDULE_FILE));
+      const scheduler = new Scheduler(deps, loadScheduleFile(cfg.MPDASH_SCHEDULE_FILE), ingest);
       const stop = (): void => scheduler.stop();
       process.once('SIGTERM', stop);
       process.once('SIGINT', stop);
@@ -163,6 +185,7 @@ async function main(argv: string[]): Promise<number> {
       if (!source || !job || !values.from || !isIsoDate(values.from) || (values.to && !isIsoDate(values.to))) return usage();
       await enqueueBackfill(sql, source, job, values.from, values.to ?? mskDate(new Date()), new Date());
       if (values.run) {
+        await failStaleRuns(sql);
         await resetStaleBackfill(sql);
         while ((await runNextBackfill(deps)) !== null) {
           // drain the queue
@@ -179,7 +202,7 @@ async function main(argv: string[]): Promise<number> {
 function usage(): number {
   process.stderr.write(
     'usage: worker run | job <name> [--from D --to D --days N --mode M --period P --full] | ' +
-      'backfill <source> <job> --from D [--to D] [--run] | migrate [--reapply] | check-keys\n',
+      'backfill <source> <job> --from D [--to D] [--run] | migrate [--reapply] | check-keys | ingest\n',
   );
   return 2;
 }

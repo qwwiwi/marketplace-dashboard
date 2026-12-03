@@ -1,7 +1,8 @@
 // db/migrations: the ledger (ops.schema_migration) is keyed by file name and the files run in
 // name order, so two branches with the same number would both apply in an order nobody
 // chose. Numbers must be unique and without gaps, and docs/MIGRATIONS.md must list
-// exactly the files and name the next free number.
+// exactly the files and name the next free number. A number taken by a branch that is not
+// merged yet may be missing only while the table names it as reserved.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -15,6 +16,9 @@ const files = readdirSync(DIR)
   .filter((f) => f.endsWith('.sql'))
   .sort();
 const numbers = files.map((f) => f.slice(0, 4));
+/** Rows «| `NNNN` | зарезервирован | ...» of the table: no file here yet. */
+const reserved = (): string[] => [...readFileSync(DOC, 'utf8').matchAll(/^\| `(\d{4})` \| зарезервирован \|/gm)].map((m) => m[1] ?? '');
+const pad = (n: number): string => String(n).padStart(4, '0');
 
 describe('db/migrations numbering', () => {
   it('every file is NNNN_name.sql and no number is used twice', () => {
@@ -23,8 +27,11 @@ describe('db/migrations numbering', () => {
     expect(dupes).toEqual([]);
   });
 
-  it('numbers run from 0001 without gaps', () => {
-    expect(numbers).toEqual(files.map((_f, i) => String(i + 1).padStart(4, '0')));
+  it('numbers run from 0001 without gaps, apart from the reserved ones', () => {
+    // A reservation ends when its file arrives: a number is never both.
+    expect(reserved().filter((n) => numbers.includes(n))).toEqual([]);
+    const all = [...numbers, ...reserved()].sort();
+    expect(all).toEqual(all.map((_n, i) => pad(i + 1)));
   });
 
   it('the header comment of a file names its own number', () => {
@@ -39,6 +46,6 @@ describe('db/migrations numbering', () => {
     const listed = [...doc.matchAll(/^\| `(\d{4})` \| `([^`]+)` \|/gm)].map((m) => [m[1], m[2]]);
     expect(listed).toEqual(files.map((f) => [f.slice(0, 4), f]));
     const next = /^Следующий свободный номер: `(\d{4})`/m.exec(doc)?.[1];
-    expect(next).toBe(String(files.length + 1).padStart(4, '0'));
+    expect(next).toBe(pad(files.length + reserved().length + 1));
   });
 });

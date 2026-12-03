@@ -1,5 +1,5 @@
 import { loadSyncStatus } from '@/lib/data.ts';
-import { mpName, mskDateTime } from '@/lib/format.ts';
+import { mpName, mskDateTimeMsk } from '@/lib/format.ts';
 
 const MAIN_SOURCES = ['wb', 'ozon', 'ozon_perf'];
 
@@ -16,11 +16,11 @@ export async function Freshness() {
   return (
     <>
       <div className="fresh" aria-label="Свежесть данных">
-        <span>Данные обновлены (МСК):</span>
+        <span>Обновлено:</span>
         {sources.length === 0 ? <span>синхронизаций ещё не было</span> : null}
         {sources.map((s) => (
           <span key={s.source} className="nowrap">
-            {mpName(s.source)} <b>{mskDateTime(s.last_success_at)}</b>
+            {mpName(s.source)} <b>{mskDateTimeMsk(s.last_success_at)}</b>
           </span>
         ))}
       </div>

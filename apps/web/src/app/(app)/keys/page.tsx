@@ -2,9 +2,10 @@ import type { Metadata } from 'next';
 
 import { MAX_KEY_DAYS } from '@mpdash/queries';
 
+import { Hint } from '@/components/hint.tsx';
 import { ErrorNotice } from '@/components/metric.tsx';
 import { loadKeys } from '@/lib/data.ts';
-import { mskDateTime } from '@/lib/format.ts';
+import { mskDateTimeMsk } from '@/lib/format.ts';
 import { requireAllowed } from '@/lib/session.ts';
 
 import { revokeKey } from './actions.ts';
@@ -29,9 +30,12 @@ export default async function KeysPage() {
   return (
     <>
       <div className="page-head">
-        <h1>Ключи API</h1>
+        <h1>
+          Ключи API
+          <Hint text={`Ключи для REST API (только чтение), срок – до ${MAX_KEY_DAYS} дней. Все даты и время – по Москве.`} />
+        </h1>
         <span className="sub">
-          Ключи для REST API (только чтение), срок – до {MAX_KEY_DAYS} дней. Документация – <a href="/api/docs">/api/docs</a>
+          <a href="/api/docs">Документация API</a>
         </span>
       </div>
       <section className="card">
@@ -45,7 +49,7 @@ export default async function KeysPage() {
               <th className="text">Имя</th>
               <th className="tag">Префикс</th>
               <th className="tag">Создал</th>
-              <th>Создан, МСК</th>
+              <th>Создан</th>
               <th>Действует до</th>
               <th>Использован</th>
               <th className="tag">Статус</th>
@@ -55,22 +59,22 @@ export default async function KeysPage() {
           <tbody>
             {keys.length === 0 ? (
               <tr>
-                <td className="text" colSpan={8}>
+                <td className="text head" colSpan={8}>
                   Ключей нет.
                 </td>
               </tr>
             ) : null}
             {keys.map((k) => (
               <tr key={k.id}>
-                <td className="text">{k.name}</td>
-                <td className="tag">
+                <td className="text head">{k.name}</td>
+                <td className="tag" data-label="Префикс">
                   <code>{k.prefix}…</code>
                 </td>
-                <td className="tag">{k.createdBy}</td>
-                <td>{mskDateTime(k.createdAt.toISOString())}</td>
-                <td>{mskDateTime(k.expiresAt.toISOString())}</td>
-                <td>{k.lastUsedAt ? mskDateTime(k.lastUsedAt.toISOString()) : 'не использовался'}</td>
-                <td className="tag">
+                <td className="tag" data-label="Создал">{k.createdBy}</td>
+                <td data-label="Создан">{mskDateTimeMsk(k.createdAt.toISOString())}</td>
+                <td data-label="Действует до">{mskDateTimeMsk(k.expiresAt.toISOString())}</td>
+                <td data-label="Использован">{k.lastUsedAt ? mskDateTimeMsk(k.lastUsedAt.toISOString()) : 'не использовался'}</td>
+                <td className="tag" data-label="Статус">
                   <span className={`badge ${STATUS[k.status].cls}`}>{STATUS[k.status].text}</span>
                 </td>
                 <td className="tag">

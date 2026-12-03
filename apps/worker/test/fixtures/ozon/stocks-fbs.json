@@ -1,0 +1,8 @@
+{
+  "products": [
+    { "sku": 9001, "offer_id": "ART-1001", "product_id": 501, "warehouse_id": 301, "warehouse_name": "Склад продавца", "present": 40, "reserved": 3, "free_stock": 37 },
+    { "sku": 9002, "offer_id": "ART-2002", "product_id": 502, "warehouse_id": 301, "warehouse_name": "Склад продавца", "present": 0, "reserved": 0, "free_stock": 0 }
+  ],
+  "cursor": "",
+  "has_next": false
+}

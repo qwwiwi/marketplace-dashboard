@@ -1,0 +1,41 @@
+[href="/brand/icon-64.png"]
+[href="/"]
+[alt=""]
+<brand name>
+[aria-label="Тёмная тема"]
+[aria-label="Разделы"]
+[href="/"]
+Сводка
+[href="/products"]
+Товары
+[href="/ads"]
+Реклама
+[href="/stocks"]
+Остатки
+[href="/status"]
+Состояние
+[href="/keys"]
+Ключи API
+[href="/connections"]
+Подключения и API
+[href="/settings"]
+Настройки
+[title="owner@test.invalid"]
+owner@test.invalid
+[action="javascript:throw new Error(&#x27;React form unexpectedly submitted.&#x27;)"]
+Выйти
+[aria-label="Свежесть данных"]
+Обновлено:
+WB
+27.11, 11:01 МСК
+[aria-label="Разделы"]
+[href="/"]
+Сводка
+[href="/products"]
+Товары
+[href="/ads"]
+Реклама
+[href="/stocks"]
+Остатки
+[href="/settings"]
+Настройки

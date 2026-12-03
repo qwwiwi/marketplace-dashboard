@@ -152,8 +152,8 @@ describe.skipIf(inject('pg').skip)('REST API endpoints (fixture DB)', () => {
     const b = await ok('/api/v1/daily?marketplace=wb&metrics=orders_sum,drr', DailyResponse);
     expect(b.data.metrics).toEqual(['orders_sum', 'drr']);
     expect(b.data.series).toHaveLength(7);
-    expect(b.data.series[0]).toEqual({ day: '2026-11-20', values: { orders_sum: 1300, drr: 0.0846 } });
-    expect(b.data.previous?.[0]).toEqual({ day: '2026-11-13', values: { orders_sum: 1000, drr: 0.11 } });
+    expect(b.data.series[0]).toEqual({ day: '2026-11-20', values: { orders_sum: 1300, drr: 0.0846 }, incomplete: false, orders_unpriced_qty: 0, orders_unpriced_share: 0, buyouts_incomplete: false, buyouts_unpriced_qty: 0, returns_unpriced_qty: 0 });
+    expect(b.data.previous?.[0]).toEqual({ day: '2026-11-13', values: { orders_sum: 1000, drr: 0.11 }, incomplete: false, orders_unpriced_qty: 0, orders_unpriced_share: 0, buyouts_incomplete: false, buyouts_unpriced_qty: 0, returns_unpriced_qty: 0 });
   });
 
   it('GET /daily?product_id: product series, days without a mart row are 0 (ratios null); unknown product 404', async () => {
@@ -213,7 +213,7 @@ describe.skipIf(inject('pg').skip)('REST API endpoints (fixture DB)', () => {
 
   it('ratios of integer counts keep their fraction: buyout_rate 0.5 in /daily and /products, not 0', async () => {
     const d = await ok('/api/v1/daily?product_id=1&period=day&compare=false&metrics=buyout_rate,avg_check', DailyResponse);
-    expect(d.data.series).toEqual([{ day: '2026-11-26', values: { buyout_rate: 0.5, avg_check: 500 } }]);
+    expect(d.data.series).toEqual([{ day: '2026-11-26', values: { buyout_rate: 0.5, avg_check: 500 }, incomplete: false, orders_unpriced_qty: 0, orders_unpriced_share: 0, buyouts_incomplete: false, buyouts_unpriced_qty: 0, returns_unpriced_qty: 0 }]);
     const all = await ok('/api/v1/daily?period=day&compare=false&metrics=buyout_rate', DailyResponse);
     // total 2026-11-26: buyouts 1+1+2 = 4 of orders 2+1+3 = 6.
     expect(all.data.series[0]?.values.buyout_rate).toBe(0.6667);
@@ -261,7 +261,7 @@ describe.skipIf(inject('pg').skip)('REST API endpoints (fixture DB)', () => {
     expect(b.data.stocks.total_available).toBe(5);
     expect(b.data.stocks.warehouses.map((w) => w.warehouse)).toEqual(['Коледино', 'Казань']);
     expect(b.data.campaigns).toEqual([
-      { marketplace: 'wb', campaign_id: 'c1', name: 'Кружки поиск', status: 'active', spend: 700, views: 7000, clicks: 140, orders: 7, orders_amount: 3500 },
+      { marketplace: 'wb', campaign_id: 'c1', name: 'Кружки поиск', status: 'active', spend: 700, views: 7000, clicks: 140, orders: 7, orders_amount: 3500, orders_sum: 3500, orders_unpriced_qty: 0 },
     ]);
     expect(b.data.finance).toEqual([
       { category: 'commission', amount: -100 },
@@ -289,9 +289,9 @@ describe.skipIf(inject('pg').skip)('REST API endpoints (fixture DB)', () => {
     const b = await ok('/api/v1/ads/campaigns', CampaignsResponse);
     expect(b.data.items.map((c) => c.campaign_id)).toEqual(['c2', 'c1']);
     const c1 = b.data.items[1];
-    expect(c1?.stats).toEqual({ spend: 770, views: 7700, clicks: 154, add_to_cart: 35, orders: 7, orders_amount: 3500, ctr: 0.02, cpc: 5, drr: 0.22 });
+    expect(c1?.stats).toEqual({ spend: 770, views: 7700, clicks: 154, add_to_cart: 35, orders: 7, orders_amount: 3500, orders_sum: 3500, orders_unpriced_qty: 0, orders_unpriced_share: 0, ctr: 0.02, cpc: 5, drr: 0.22, cpm: 100, cr: 0.0455, cart_rate: 0.2273, cost_per_cart: 22, cost_per_order: 110 });
     expect(c1?.previous?.spend).toBe(700);
-    expect(b.data.totals).toEqual({ ad_spend: 1820, ad_spend_unallocated: 70, orders_sum: 19600, drr: 0.0929 });
+    expect(b.data.totals).toEqual({ ad_spend: 1820, ad_spend_unallocated: 70, orders_sum: 19600, orders_unpriced_qty: 0, orders_unpriced_share: 0, drr: 0.0929 });
     const paused = await ok('/api/v1/ads/campaigns?status=paused', CampaignsResponse);
     expect(paused.data.items.map((c) => c.campaign_id)).toEqual(['c2']);
     const wb = await ok('/api/v1/ads/campaigns?marketplace=wb', CampaignsResponse);
@@ -322,8 +322,8 @@ describe.skipIf(inject('pg').skip)('REST API endpoints (fixture DB)', () => {
     ]);
     expect(b.data.items[1]?.avg_daily_orders_14d).toBe(2);
     expect(b.data.totals).toEqual([
-      { marketplace: 'ozon', products: 1, available: 100, low: 0, out_of_stock_with_demand: 0 },
-      { marketplace: 'wb', products: 2, available: 5, low: 2, out_of_stock_with_demand: 1 },
+      { marketplace: 'ozon', products: 1, available: 100, low: 0, out_of_stock_with_demand: 0, snapshot_at: '2026-11-27T07:00:00.000Z' },
+      { marketplace: 'wb', products: 2, available: 5, low: 2, out_of_stock_with_demand: 1, snapshot_at: '2026-11-27T08:00:00.000Z' },
     ]);
     const low = await ok('/api/v1/stocks?low_only=true', StocksResponse);
     expect(low.data.items.map((i) => i.product_id)).toEqual([2, 1]);
@@ -384,6 +384,7 @@ describe.skipIf(inject('pg').skip)('REST API endpoints (fixture DB)', () => {
     expect(Object.values(ROUTES).map((r) => r.path).sort()).toEqual([
       '/api/v1/ads/campaigns',
       '/api/v1/ads/campaigns/{marketplace}/{campaign_id}',
+      '/api/v1/ads/overview',
       '/api/v1/daily',
       '/api/v1/finance/breakdown',
       '/api/v1/metrics',
@@ -394,6 +395,7 @@ describe.skipIf(inject('pg').skip)('REST API endpoints (fixture DB)', () => {
       '/api/v1/stocks',
       '/api/v1/summary',
       '/api/v1/sync/status',
+      '/api/v1/whoami',
     ]);
   });
 

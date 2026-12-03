@@ -4,6 +4,9 @@
 import { z } from 'zod';
 
 import { PeriodQuery } from '@mpdash/queries';
+import { ALL_MARKETPLACES, ONLY_MARKETPLACE } from '@mpdash/queries/marketplaces';
+
+import { DEFAULT_PERIOD, periodQuery, PICKER_PERIODS, pickerActive } from './period-query.ts';
 
 export type SearchParams = Record<string, string | string[] | undefined>;
 
@@ -15,7 +18,9 @@ export interface ParsedPeriod {
   error: string | null;
 }
 
-const DEFAULT: PeriodState = { period: 'week', compare: true, marketplace: 'all' };
+export { DEFAULT_PERIOD, periodQuery, PICKER_PERIODS, pickerActive };
+
+const DEFAULT: PeriodState = { period: DEFAULT_PERIOD, compare: true, marketplace: 'all' };
 
 function first(v: string | string[] | undefined): string | undefined {
   return Array.isArray(v) ? v[0] : v;
@@ -35,31 +40,21 @@ export function parsePeriod(sp: SearchParams): ParsedPeriod {
   const raw = periodRaw(sp);
   // A custom range without the custom kind: the form sends period=custom, links may not.
   if (raw.period === undefined && (raw.from !== undefined || raw.to !== undefined)) raw.period = 'custom';
+  // No period in the link: the cabinet's default, not the one of REST.
+  if (raw.period === undefined) raw.period = DEFAULT_PERIOD;
+  // One marketplace: a link saved with either of them opens the whole cabinet, which is that one.
+  if (ONLY_MARKETPLACE && ALL_MARKETPLACES.some((m) => m === raw.marketplace)) delete raw.marketplace;
   const p = PeriodQuery.safeParse(raw);
   if (p.success) return { state: p.data, error: null };
   const issue = p.error.issues[0];
   const msg = issue?.message ?? '';
-  let error = 'Неверные параметры периода – показана неделя.';
-  if (msg.includes('366')) error = 'Период длиннее 366 дней – показана неделя.';
-  else if (msg.includes('earlier')) error = 'Дата «по» раньше даты «с» – показана неделя.';
-  else if (msg.includes('needs from and to')) error = 'Для произвольного периода нужны обе даты – показана неделя.';
-  else if (msg.includes('date') || msg.includes('calendar')) error = 'Неверная дата – показана неделя.';
+  const shown = 'показаны 30 дней';
+  let error = `Неверные параметры периода – ${shown}.`;
+  if (msg.includes('366')) error = `Период длиннее 366 дней – ${shown}.`;
+  else if (msg.includes('earlier')) error = `Дата «по» раньше даты «с» – ${shown}.`;
+  else if (msg.includes('needs from and to')) error = `Для произвольного периода нужны обе даты – ${shown}.`;
+  else if (msg.includes('date') || msg.includes('calendar')) error = `Неверная дата – ${shown}.`;
   return { state: { ...DEFAULT, marketplace: raw.marketplace === 'wb' || raw.marketplace === 'ozon' ? raw.marketplace : 'all' }, error };
-}
-
-/** Query string of a period state; defaults are left out to keep links short. */
-export function periodQuery(s: PeriodState, extra: Record<string, string | undefined> = {}): string {
-  const q = new URLSearchParams();
-  if (s.period !== 'week') q.set('period', s.period);
-  if (s.period === 'custom') {
-    if (s.from) q.set('from', s.from);
-    if (s.to) q.set('to', s.to);
-  }
-  if (!s.compare) q.set('compare', 'false');
-  if (s.marketplace !== 'all') q.set('marketplace', s.marketplace);
-  for (const [k, v] of Object.entries(extra)) if (v !== undefined && v !== '') q.set(k, v);
-  const t = q.toString();
-  return t ? `?${t}` : '';
 }
 
 export function textParam(sp: SearchParams, key: string, max = 100): string | undefined {

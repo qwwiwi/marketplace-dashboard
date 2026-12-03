@@ -25,6 +25,7 @@ mkdir -p "$bin" "$fx"
 export FX="$fx"
 export MPDASH_ROOT="$tmp/srv/mpdash" MPDASH_CADDYFILE="$tmp/etc/caddy/Caddyfile" MPDASH_PROC_MEMINFO="$fx/meminfo"
 export MPDASH_RECHECK_SLEEP=0
+export MPDASH_SRV_DIR="$tmp/srv" MPDASH_SYSTEMD_DIR="$tmp/etc/systemd/system" MPDASH_CRON_DIR="$tmp/etc/cron.d" MPDASH_LOCK_DIR="$tmp" MPDASH_SYS_NET="$tmp/net"
 export MPDASH_FAKE_TARGET="$tmp/etc/caddy/sites/mpdash.caddy"
 export MPDASH_LOCK_FILE="$tmp/deploy.lock" MPDASH_CRON_FILE="$tmp/etc/cron.d/mpdash-watchdog"
 IMPORT_LINE="import $tmp/etc/caddy/sites/*.caddy"
@@ -33,6 +34,12 @@ shim() { cat >"$bin/$1"; chmod +x "$bin/$1"; }
 shim id <<'EOF'
 #!/bin/sh
 cat "$FX/uid"
+EOF
+# date: $FX/now replaces the UTC time stamp of a file name.
+shim date <<'EOF'
+#!/bin/sh
+case "$*" in *%Y%m%dT%H%M%SZ*) [ ! -f "$FX/now" ] || { cat "$FX/now"; exit 0; } ;; esac
+exec /bin/date "$@"
 EOF
 shim nproc <<'EOF'
 #!/bin/sh
@@ -92,14 +99,14 @@ EOF
 shim systemctl <<'EOF'
 #!/bin/sh
 case "$1" in
-  is-active) s="$(cat "$FX/unit-$2" 2>/dev/null || echo active)"; echo "$s"; [ "$s" = active ] ;;
+  is-active) [ "$2" != -q ] || shift; s="$(cat "$FX/unit-$2" 2>/dev/null || echo active)"; echo "$s"; [ "$s" = active ] ;;
   reload)
     echo "reload $2" >>"$FX/calls"
     [ -f "$FX/reload-fail" ] && exit 1
     # The live config now has mpdash iff the file is on disk and imported.
     if [ -f "$MPDASH_FAKE_TARGET" ]; then touch "$FX/live-mpdash"; else rm -f "$FX/live-mpdash"; fi
     exit 0 ;;
-  daemon-reload|enable|disable|start) echo "systemctl $*" >>"$FX/calls"; [ ! -f "$FX/enable-fail" ] ;;
+  daemon-reload|enable|disable|start|stop) echo "systemctl $*" >>"$FX/calls"; [ ! -f "$FX/enable-fail" ] ;;
   # show -p Requires --value docker.service: the drop-in counts as loaded once it is on disk.
   show) [ -f "$MPDASH_FW_DROPIN" ] && [ ! -f "$FX/dropin-notloaded" ] && echo "containerd.service mpdash-fw.service"; exit 0 ;;
   *) exit 2 ;;
@@ -161,7 +168,19 @@ case "$1 $2" in
         [ ! -f "$FX/bot-new-id" ] || cat "$FX/bot-new-id" >>"$FX/ids"
         [ ! -f "$FX/bot-down" ] || exit 1 ;;
       compose*--remove-orphans*) [ ! -f "$FX/flag-on-up" ] || echo "free on /srv: 3 GiB" >"$MPDASH_ROOT/state/watchdog.stopped" ;;
-      compose*pg_dump*) [ -f "$FX/dump-empty" ] || printf 'PGDMP-fake' ;;
+      compose*pg_dump*) [ -f "$FX/dump-empty" ] || cat "$FX/dump" 2>/dev/null || printf 'PGDMP-fake' ;;
+      # running: services of the previous version up before the deploy; ps-fail: the listing fails
+      # (after a part of the list); migrate-fail: worker migrate fails; migrate-out: its output.
+      compose*"ps --services --status running"*) cat "$FX/running" 2>/dev/null || true; [ ! -f "$FX/ps-fail" ] || exit 1 ;;
+      compose*"run --rm -T migrate"*) touch "$FX/migrate-ran"; cat "$FX/migrate-out" 2>/dev/null || true; [ ! -f "$FX/migrate-fail" ] || exit 1 ;;
+      # The migration ledger: ledger (default 0021), after `migrate` ran ledger-after if present;
+      # ledger-down / ledger-down-after: it cannot be read before / after `migrate`.
+      compose*psql*"to_regclass('ops.schema_migration')"*)
+        if [ -f "$FX/migrate-ran" ]; then [ ! -f "$FX/ledger-down-after" ] || exit 1; else [ ! -f "$FX/ledger-down" ] || exit 1; fi
+        echo t ;;
+      compose*psql*"from ops.schema_migration"*)
+        if [ -f "$FX/migrate-ran" ] && [ -f "$FX/ledger-after" ]; then cat "$FX/ledger-after"
+        else cat "$FX/ledger" 2>/dev/null || printf '0021_a.sql aa\n'; fi ;;
       # smoke's TCP probe (node -e SCRIPT TARGET...): a target is open if listed in probe-open-<svc>;
       # WB / Ozon hosts are open unless egress-down.
       compose*"exec -T "*" node -e "*)
@@ -193,56 +212,7 @@ EOF
 # iptables / ip6tables: a table model in $FX/ipt/<family>/<table>/<chain> ("-A CHAIN spec" lines).
 # Changing calls go to $FX/calls. Faults: ipt-down (exit 3 always), ipt-fail (changing calls
 # fail), ipt-noaddrtype (the addrtype match is unknown, exit 2).
-cat >"$bin/iptables" <<'EOF'
-#!/usr/bin/env python3
-import os, sys
-fam = os.path.basename(sys.argv[0]); fx = os.environ["FX"]
-args = sys.argv[1:]
-if args[:1] == ["-w"]: args = args[2:] if args[1:2] and args[1].isdigit() else args[1:]
-if os.path.exists(f"{fx}/ipt-down"): sys.stderr.write("iptables: cannot open tables\n"); sys.exit(3)
-table = "filter"
-if args[:1] == ["-t"]: table = args[1]; args = args[2:]
-builtin = {"filter": ["INPUT", "FORWARD", "OUTPUT"], "mangle": ["PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"]}[table]
-d = f"{fx}/ipt/{fam}/{table}"; os.makedirs(d, exist_ok=True)
-for b in builtin:
-    open(f"{d}/{b}", "a").close()
-def chains():
-    return builtin + sorted(c for c in os.listdir(d) if c not in builtin)
-def rules(c): return [l for l in open(f"{d}/{c}").read().splitlines() if l]
-def save(c, rs): open(f"{d}/{c}", "w").write("".join(r + "\n" for r in rs))
-cmd, chain, rest = args[0], (args[1] if len(args) > 1 else None), args[2:]
-if cmd in ("-N", "-X", "-F", "-A", "-I", "-D"):
-    open(f"{fx}/calls", "a").write(" ".join([fam, "-t", table] + args) + "\n")
-    if os.path.exists(f"{fx}/ipt-fail"): sys.exit(1)
-if cmd == "-C" and "addrtype" in rest and os.path.exists(f"{fx}/ipt-noaddrtype"): sys.exit(2)
-exists = chain is not None and os.path.exists(f"{d}/{chain}")
-if cmd == "-S":
-    if chain and not exists: sys.exit(1)
-    for c in ([chain] if chain else chains()):
-        print(f"-P {c} ACCEPT" if c in builtin else f"-N {c}")
-    for c in ([chain] if chain else chains()):
-        for r in rules(c): print(r)
-    sys.exit(0)
-if cmd == "-N":
-    if exists: sys.exit(1)
-    save(chain, []); sys.exit(0)
-if not exists: sys.exit(1)
-if cmd == "-X":
-    if rules(chain) or any(r.endswith(f"-j {chain}") for c in chains() for r in rules(c)): sys.exit(1)
-    os.remove(f"{d}/{chain}"); sys.exit(0)
-if cmd == "-F": save(chain, []); sys.exit(0)
-if cmd == "-I" and rest and rest[0].isdigit():
-    pos = int(rest[0]) - 1; rest = rest[1:]
-else: pos = 0
-line = " ".join(["-A", chain] + rest)
-rs = rules(chain)
-if cmd == "-A": save(chain, rs + [line])
-elif cmd == "-I": save(chain, rs[:pos] + [line] + rs[pos:])
-elif cmd == "-C": sys.exit(0 if line in rs else 1)
-elif cmd == "-D":
-    if line not in rs: sys.exit(1)
-    rs.remove(line); save(chain, rs)
-EOF
+cp "$here/fake/iptables" "$bin/iptables"
 chmod +x "$bin/iptables"; cp "$bin/iptables" "$bin/ip6tables"
 export MPDASH_FW_UNIT="$tmp/etc/systemd/system/mpdash-fw.service" MPDASH_FW_IPV6_PROC="$fx/if_inet6"
 export MPDASH_FW_DROPIN="$tmp/etc/systemd/system/docker.service.d/mpdash-fw.conf"
@@ -635,6 +605,88 @@ if ! run_up && grep -q 'core.item' "$fx/out" && grep -q 'migrations NOT run' "$f
    && grep -q 'drop database if exists mpdash_restore_check' "$fx/calls" && ! ls "$MPDASH_ROOT"/backups/pre-migrate-*.dump >/dev/null 2>&1; then
   ok "U14 row count differs after the scratch restore: STOP, migrations not run, scratch dropped"
 else bad "U14"; cat "$fx/out"; fi
+# A failed migration rolls back; the services of the previous
+# version that ran before the deploy start again instead of staying stopped.
+good_host; mkdir -p "$MPDASH_ROOT/data/db"; echo 17 >"$MPDASH_ROOT/data/db/PG_VERSION"; printf 'worker\napi\nweb\n' >"$fx/running"; touch "$fx/migrate-fail"
+if ! run_up && [ -n "$(line_of 'run --rm -T migrate')" ] && [ -n "$(line_of 'start worker api web')" ] \
+   && [ "$(line_of 'start worker api web')" -gt "$(line_of 'run --rm -T migrate')" ] && grep -q 'started again' "$fx/out" \
+   && ! grep -q -- '--remove-orphans' "$fx/calls"; then
+  ok "UM1 worker migrate fails: STOP, the stopped services of the previous version (worker api web) started again"
+else bad "UM1"; cat "$fx/out"; grep -E "stop|start|migrate" "$fx/calls"; fi
+good_host; mkdir -p "$MPDASH_ROOT/data/db"; echo 17 >"$MPDASH_ROOT/data/db/PG_VERSION"; printf 'worker\napi\nweb\n' >"$fx/running"
+if run_up && ! grep -q 'start worker' "$fx/calls" && grep -q -- '--remove-orphans' "$fx/calls"; then
+  ok "UM2 migrations applied: no restart of the previous version, the new one starts"
+else bad "UM2"; cat "$fx/out"; grep -E "stop|start" "$fx/calls"; fi
+# One migration file is one transaction: the files before the failed one stay applied. The
+# previous version starts again only on the ledger it ran on.
+db_host() { good_host; mkdir -p "$MPDASH_ROOT/data/db"; echo 17 >"$MPDASH_ROOT/data/db/PG_VERSION"; printf 'worker\napi\nweb\n' >"$fx/running"; }
+applying() { for v in "$@"; do printf '{"ts":"t","event":"migrate.apply","version":"%s"}\n' "$v"; done; }
+no_start() { ! grep -qE 'compose .* start( |$)' "$fx/calls" && ! grep -q -- '--remove-orphans' "$fx/calls"; }
+marker="$MPDASH_ROOT/state/migrate-incomplete"
+first_dump() { find "$MPDASH_ROOT/backups" -name 'pre-migrate-*.dump' | sort | head -1; }
+db_host; touch "$fx/migrate-fail"; applying 0022_b.sql >"$fx/migrate-out"
+if ! run_up && [ -n "$(line_of 'start worker api web')" ] && grep -q 'failed: 0022_b.sql' "$fx/out" && grep -q 'ledger unchanged' "$fx/out" && [ ! -e "$marker" ]; then
+  ok "UM4 the first file fails: ledger unchanged, the previous version started again, the file named"
+else bad "UM4"; cat "$fx/out"; grep -E "stop|start|migrate" "$fx/calls"; fi
+db_host; touch "$fx/migrate-fail"; applying 0022_b.sql 0023_c.sql >"$fx/migrate-out"; printf '0021_a.sql aa\n0022_b.sql bb\n' >"$fx/ledger-after"
+if ! run_up && no_start && grep -q 'applied: 0022_b.sql$' "$fx/out" && grep -q 'failed: 0023_c.sql$' "$fx/out" && ! grep -q 'not applied' "$fx/out" \
+   && grep -q 'worker api web .*stay stopped' "$fx/out" && grep -qE '^ +/.*/deploy/shared/up\.sh$' "$fx/out" && grep -qF "$(first_dump)" "$fx/out" && [ -s "$marker" ]; then
+  ok "UM5 a file committed, the next failed: nothing started, applied and failed files, rerun and restore commands"
+else bad "UM5"; cat "$fx/out"; grep -E "stop|start|migrate" "$fx/calls"; fi
+# The rerun fails at the same file: its own ledger did not change, but the database still is not
+# the one of the previous version. The dump of the first run is the one to restore: retention keeps it.
+made="$(first_dump)"; dump1="$MPDASH_ROOT/backups/pre-migrate-20200101T000000Z.dump"
+mv "$made" "$dump1"; sed "s|$made|$dump1|" "$marker" >"$fx/marker" || true; cp "$fx/marker" "$marker"
+for d in 20200102 20200103 20200104; do echo x >"$MPDASH_ROOT/backups/pre-migrate-${d}T000000Z.dump"; done
+cp "$fx/ledger-after" "$fx/ledger"; rm "$fx/ledger-after" "$fx/migrate-ran"; applying 0023_c.sql >"$fx/migrate-out"
+if ! run_up && no_start && grep -q 'failed: 0023_c.sql$' "$fx/out" && grep -qF "$dump1" "$fx/out" && [ -s "$dump1" ] \
+   && [ ! -e "$MPDASH_ROOT/backups/pre-migrate-20200103T000000Z.dump" ]; then
+  ok "UM6 the rerun fails at the same file: still nothing started, the dump of the first run kept and named"
+else bad "UM6"; cat "$fx/out"; ls "$MPDASH_ROOT/backups"; grep -E "stop|start|migrate" "$fx/calls"; fi
+# The dump was restored by hand: the ledger is the old one again, the record is dropped.
+cp -R "$MPDASH_ROOT/state" "$tmp/state-incomplete"
+rm "$fx/ledger" "$fx/migrate-ran"; applying 0022_b.sql >"$fx/migrate-out"
+if ! run_up && [ -n "$(line_of 'start worker api web')" ] && [ ! -e "$marker" ]; then ok "UM7 after a restore of the dump a failure starts the previous version again"
+else bad "UM7"; cat "$fx/out"; fi
+db_host; cp "$tmp/state-incomplete/migrate-incomplete" "$marker"; printf '0021_a.sql aa\n0022_b.sql bb\n' >"$fx/ledger"
+if run_up && [ ! -e "$marker" ] && grep -q -- '--remove-orphans' "$fx/calls"; then ok "UM8 a successful rerun drops the record and starts the new version"
+else bad "UM8"; cat "$fx/out"; fi
+db_host; touch "$fx/migrate-fail" "$fx/ledger-down-after"; applying 0022_b.sql >"$fx/migrate-out"
+if ! run_up && no_start && grep -q 'ledger cannot be read' "$fx/out" && grep -q 'stay stopped' "$fx/out" && grep -qF "$(first_dump)" "$fx/out"; then
+  ok "UM9 the ledger cannot be read after the failure: nothing started, the same next steps"
+else bad "UM9"; cat "$fx/out"; fi
+db_host; touch "$fx/ledger-down"
+if ! run_up && ! grep -q 'run --rm -T migrate' "$fx/calls" && grep -q 'migrations NOT run' "$fx/out" && [ -n "$(line_of 'start worker api web')" ]; then
+  ok "UM10 the ledger cannot be read before the migrations: they do not run, the previous version started again"
+else bad "UM10"; cat "$fx/out"; fi
+# Dumps made in one second get names of their own: the pinned dump of the first run is never
+# replaced by one of the half-migrated database, however often the rerun fails.
+db_host; echo 20251203T101010Z >"$fx/now"; printf 'first' >"$fx/dump"
+touch "$fx/migrate-fail"; applying 0022_b.sql 0023_c.sql >"$fx/migrate-out"; printf '0021_a.sql aa\n0022_b.sql bb\n' >"$fx/ledger-after"
+run_up || true
+pinned="$(sed -n 's/^dump //p' "$marker")"; same=1
+cp "$fx/ledger-after" "$fx/ledger"; rm "$fx/ledger-after"
+for n in 1 2 3 4; do
+  if [ "$n" = 3 ]; then echo 20251203T101011Z >"$fx/now"; fi
+  rm -f "$fx/migrate-ran"; printf 'retry%s' "$n" >"$fx/dump"; ! run_up || same=0
+  [ "$(cat "$pinned")" = first ] && grep -qF "$(sha256sum "$pinned" | cut -d' ' -f1)" "$pinned.sha256" && grep -qF "<$pinned " "$fx/out" || same=0
+done
+if [ "$same" = 1 ] && [ "$(find "$MPDASH_ROOT/backups" -name 'pre-migrate-*.dump' | wc -l | tr -d ' ')" = 3 ] \
+   && [ "$(find "$MPDASH_ROOT/backups" -name 'pre-migrate-*.dump' -exec cat {} + | grep -oE 'first|retry[34]' | sort | tr '\n' ' ')" = "first retry3 retry4 " ]; then
+  ok "UM11 four failed reruns, two in the second of the first run: the first dump untouched, the last two kept next to it"
+else bad "UM11"; cat "$fx/out"; grep -H . "$MPDASH_ROOT"/backups/*.dump; fi
+# A clock set back: the dump just made sorts as the oldest, retention still keeps it.
+db_host; echo 20251203T101010Z >"$fx/now"; mkdir -p "$MPDASH_ROOT/backups"
+for d in 20260101 20260102; do echo x >"$MPDASH_ROOT/backups/pre-migrate-${d}T000000Z.dump"; done
+if run_up && [ -s "$MPDASH_ROOT/backups/pre-migrate-20251203T101010Z.dump" ]; then ok "UM12 the dump of this run is kept whatever the clock says"
+else bad "UM12"; cat "$fx/out"; ls "$MPDASH_ROOT/backups"; fi
+# Without the list of running services there is nothing to start
+# again after a STOP – the deploy aborts before any service is stopped.
+good_host; mkdir -p "$MPDASH_ROOT/data/db"; echo 17 >"$MPDASH_ROOT/data/db/PG_VERSION"; printf 'worker\n' >"$fx/running"; touch "$fx/ps-fail" "$fx/migrate-fail"
+if ! run_up && [ -n "$(line_of 'ps --services --status running')" ] && grep -q 'cannot list the running services' "$fx/out" \
+   && ! grep -qE 'compose .* (stop|start|rm)( |$)' "$fx/calls" && ! grep -qE 'pg_dump|run --rm -T migrate|--remove-orphans' "$fx/calls"; then
+  ok "UM3 compose ps fails: STOP before stop – no service stopped, no dump, no migrate"
+else bad "UM3"; cat "$fx/out"; grep -E "stop|start|migrate|pg_dump|ps " "$fx/calls"; fi
 
 # 5. Image cleanup only by ids recorded in state, never by tag.
 good_host; mkdir -p "$MPDASH_ROOT/images"; mk_tar mpdash-app-t5.tar '["mpdash-app:t5"]'; echo "Loaded image: mpdash-app:t5" >"$fx/loaded"
@@ -773,16 +825,16 @@ grep -qE '^(ip6?tables|systemctl (enable|disable|daemon-reload))' "$fx/calls" &&
 export MPDASH_PREFLIGHT=true MPDASH_SMOKE=true
 changing='^(reload|load|docker (compose .*(up|down|pull|run|rm)|image load|load|rm|network rm|run|stop)|ip6?tables |systemctl (enable|daemon-reload))'
 good_host
-if run_up && [ "$(line_of 'iptables -t filter -I INPUT 1 -i br-mpd+ -j MPDASH-FW')" -lt "$(line_of 'compose .* up -d --wait db')" ] \
-   && [ "$(line_of 'ip6tables -t mangle -I PREROUTING 1 -i br-mpd+ -m addrtype --dst-type LOCAL -j MPDASH-FW')" -lt "$(line_of 'compose .* up -d --wait db')" ] \
-   && [ "$(njumps)" = 6 ] && [ "$(fwlive filter | grep -cxF -- '-A MPDASH-FW -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN')" = 2 ] \
+if run_up && [ "$(line_of 'iptables -t filter -I INPUT 1 -i br-mpd-int -j MPDASH-FW')" -lt "$(line_of 'compose .* up -d --wait db')" ] \
+   && [ "$(line_of 'ip6tables -t mangle -I PREROUTING 1 -i br-mpd-int -m addrtype --dst-type LOCAL -j MPDASH-FW')" -lt "$(line_of 'compose .* up -d --wait db')" ] \
+   && [ "$(njumps)" = 18 ] && [ "$(fwlive filter | grep -cxF -- '-A MPDASH-FW -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN')" = 2 ] \
    && [ "$(fwlive mangle | grep -cxF -- '-A MPDASH-FW -j DROP')" = 2 ] && [ -f "$MPDASH_ROOT/state/fw-installed" ] \
    && grep -qx "ExecStart=/.*/deploy/shared/mpdash-fw.sh apply" "$MPDASH_FW_UNIT" \
    && grep -qx 'Before=docker.service' "$MPDASH_FW_UNIT" && [ -s "$MPDASH_ROOT/state/fw-unit-installed" ] && grep -q '^systemctl enable mpdash-fw.service' "$fx/calls" \
    && [ "$("$shared/mpdash-fw.sh" status | cut -d' ' -f1)" = active ]; then
   ok "U17 mpdash-fw: MPDASH-FW in INPUT and PREROUTING (IPv4, IPv6) before the first container, recorded, mpdash-fw.service before docker, enabled"
 else bad "U17"; cat "$fx/out"; fwlive filter; fwlive mangle; fi
-if run_up && ! grep -qE '^ip6?tables -t [a-z]+ -(N|A|I|F)' "$fx/calls" && [ "$(njumps)" = 6 ] && ! grep -q 'daemon-reload' "$fx/calls"; then
+if run_up && ! grep -qE '^ip6?tables -t [a-z]+ -(N|A|I|F)' "$fx/calls" && [ "$(njumps)" = 18 ] && ! grep -q 'daemon-reload' "$fx/calls"; then
   ok "U18 rerun: rules and unit already in place, nothing added twice"
 else bad "U18"; grep -E 'tables|systemctl' "$fx/calls"; fi
 good_host; iptables -w -t mangle -N MPDASH-FW
@@ -798,15 +850,15 @@ if ! run_up && grep -q 'not on a br-mpd\* bridge' "$fx/out" && nochange; then ok
 
 # Review of the change: tailnet, a half-done apply, a hung boot unit, isolation lost later.
 good_host
-if run_up && [ "$(fwlive mangle | grep -cxF -- '-A FORWARD -i br-mpd+ -o tailscale0 -j MPDASH-FW')" = 2 ] \
+if run_up && [ "$(fwlive mangle | grep -cxF -- '-A FORWARD -i br-mpd-int -o tailscale0 -j MPDASH-FW')" = 2 ] \
    && grep -qx 'TimeoutStartSec=30' "$MPDASH_FW_UNIT" && grep -q '^ExecStart=' "$MPDASH_FW_UNIT"; then
   ok "U23 mangle FORWARD -o tailscale0 -> MPDASH-FW (IPv4, IPv6); unit with TimeoutStartSec=30"
 else bad "U23"; fwlive mangle; fi
-iptables -w -t filter -D INPUT -i br-mpd+ -j MPDASH-FW; ip6tables -w -t mangle -D FORWARD -i br-mpd+ -o tailscale0 -j MPDASH-FW
-if [ "$("$shared/mpdash-fw.sh" status | cut -d' ' -f1)" = partial ] && run_up && [ "$(njumps)" = 6 ]; then
+iptables -w -t filter -D INPUT -i br-mpd-int -j MPDASH-FW; ip6tables -w -t mangle -D FORWARD -i br-mpd-int -o tailscale0 -j MPDASH-FW
+if [ "$("$shared/mpdash-fw.sh" status | cut -d' ' -f1)" = partial ] && run_up && [ "$(njumps)" = 18 ]; then
   ok "U24 half-done apply (live ⊂ record): status partial, up.sh completes it"
 else bad "U24"; cat "$fx/out"; fi
-printf 'w1\n' >"$fx/ids"; printf 'container w1\n' >"$MPDASH_ROOT/state/docker-owned"; iptables -w -t filter -D INPUT -i br-mpd+ -j MPDASH-FW; : >"$fx/calls"
+printf 'w1\n' >"$fx/ids"; printf 'container w1\n' >"$MPDASH_ROOT/state/docker-owned"; iptables -w -t filter -D INPUT -i br-mpd-int -j MPDASH-FW; : >"$fx/calls"
 "$shared/watchdog.sh" >/dev/null 2>&1 || true
 if grep -q '^docker stop -t 30 w1' "$fx/calls" && grep -q 'mpdash-fw is not active' "$MPDASH_ROOT/state/watchdog.stopped"; then
   ok "W5 watchdog: mpdash-fw recorded but not active -> recorded containers stopped, stop flag written"
@@ -819,12 +871,12 @@ good_host
 if run_up && grep -qx 'Requires=mpdash-fw.service' "$MPDASH_FW_DROPIN" && grep -qx 'After=mpdash-fw.service' "$MPDASH_FW_DROPIN" \
    && [ -s "$MPDASH_ROOT/state/fw-dropin-installed" ] && grep -qx 'Before=docker.service' "$MPDASH_FW_UNIT" \
    && [ "$(line_of 'systemctl daemon-reload')" -lt "$(line_of 'compose .* up -d --wait db')" ] \
-   && [ "$("$shared/mpdash-fw.sh" boot | cut -d' ' -f1)" = required ] && grep -q 'mpdash-fw: docker.service drop-in written' "$fx/out"; then
+   && [ "$("$shared/mpdash-fw.sh" boot | cut -d' ' -f1)" = required ] && grep -q 'mpdash-fw: written: .*mpdash-fw.conf' "$fx/out"; then
   ok "U25 install: docker.service drop-in Requires= / After=mpdash-fw.service written and recorded before the first container"
   [ "$(line_of 'systemctl start mpdash-fw.service')" -lt "$(line_of 'compose .* up -d --wait db')" ] \
     && ok "U25b install: mpdash-fw.service started once under systemd before the first container" || bad "U25b"
 else bad "U25"; cat "$fx/out"; cat "$MPDASH_FW_DROPIN" 2>/dev/null || true; fi
-if run_up && ! grep -q 'daemon-reload' "$fx/calls" && ! grep -q 'drop-in written' "$fx/out"; then ok "U26 rerun: drop-in already in place, no daemon-reload"; else bad "U26"; cat "$fx/out"; fi
+if run_up && ! grep -q 'daemon-reload' "$fx/calls" && ! grep -q 'mpdash-fw: written' "$fx/out"; then ok "U26 rerun: drop-in already in place, no daemon-reload"; else bad "U26"; cat "$fx/out"; fi
 touch "$fx/dropin-notloaded"
 if ! run_up && grep -q 'daemon-reload' "$fx/calls" && grep -q 'does not require mpdash-fw.service after daemon-reload' "$fx/out" && ! grep -q 'compose .* up' "$fx/calls" \
    && [ "$("$shared/mpdash-fw.sh" boot | cut -d' ' -f1)" = notloaded ]; then
@@ -849,7 +901,7 @@ if "$shared/rollback.sh" --keep-caddy >"$fx/out" 2>&1 && [ ! -e "$MPDASH_FW_DROP
 else bad "R16"; cat "$fx/out"; fi
 good_host; run_up || bad "R17 setup"; { echo '# edited by hand' >>"$MPDASH_FW_DROPIN"; } 2>/dev/null || true; edited="$(cat "$MPDASH_FW_DROPIN" 2>/dev/null || true)"; : >"$fx/calls"
 if ! "$shared/rollback.sh" --keep-caddy >"$fx/out" 2>&1 && [ "$(cat "$MPDASH_FW_DROPIN")" = "$edited" ] && [ -f "$MPDASH_FW_UNIT" ] \
-   && grep -q 'mpdash-fw.conf is not the drop-in up.sh wrote – left alone' "$fx/out" && [ "$(njumps)" = 6 ] && ! grep -qE '^(ip6?tables|systemctl)' "$fx/calls"; then
+   && grep -q 'mpdash-fw.conf is not the drop-in up.sh wrote – left alone' "$fx/out" && [ "$(njumps)" = 18 ] && ! grep -qE '^(ip6?tables|systemctl)' "$fx/calls"; then
   ok "R17 rollback: drop-in changed by hand -> drop-in, unit and rules left alone, exit 1"
 else bad "R17"; cat "$fx/out"; fi
 
@@ -861,10 +913,10 @@ if "$shared/rollback.sh" --keep-caddy >"$fx/out" 2>&1 && [ "$(njumps)" = 0 ] && 
   ok "R13 rollback: containers first, then MPDASH-FW jumps and chains (IPv4, IPv6) and mpdash-fw.service removed"
 else bad "R13"; cat "$fx/out"; fi
 good_host; run_up || bad "R14 setup"; iptables -w -t filter -A MPDASH-FW -j ACCEPT; : >"$fx/calls"
-if ! "$shared/rollback.sh" --keep-caddy >"$fx/out" 2>&1 && grep -q 'differ from' "$fx/out" && [ "$(njumps)" = 6 ] && [ -f "$MPDASH_FW_UNIT" ]; then
+if ! "$shared/rollback.sh" --keep-caddy >"$fx/out" 2>&1 && grep -q 'differ from' "$fx/out" && [ "$(njumps)" = 18 ] && [ -f "$MPDASH_FW_UNIT" ]; then
   ok "R14 rollback: MPDASH-FW edited by hand -> rules and unit left as is, exit 1"
 else bad "R14"; cat "$fx/out"; fi
-good_host; iptables -w -t filter -N MPDASH-FW; iptables -w -t filter -I INPUT 1 -i br-mpd+ -j MPDASH-FW; : >"$fx/calls"
+good_host; iptables -w -t filter -N MPDASH-FW; iptables -w -t filter -I INPUT 1 -i br-mpd-int -j MPDASH-FW; : >"$fx/calls"
 "$shared/rollback.sh" --keep-caddy >"$fx/out" 2>&1 || true
 if [ "$(njumps)" = 1 ] && ! grep -qE '^ip6?tables' "$fx/calls" && grep -q 'none removed' "$fx/out"; then ok "R15 rollback: unrecorded MPDASH-FW not touched"; else bad "R15"; cat "$fx/out"; fi
 
@@ -876,7 +928,7 @@ probed() { grep "exec -T $1 node -e " "$fx/calls" | grep -q "192.0.2.10:9201" &&
 good_host; busy_ss; out="$(smoke_out)"
 grep -q 'FAIL  mpdash-fw: absent' <<<"$out" && ok "S2 smoke: mpdash-fw not installed -> FAIL" || { bad "S2"; grep mpdash-fw <<<"$out"; }
 good_host; busy_ss; "$shared/mpdash-fw.sh" install >/dev/null 2>&1; echo n1 >"$fx/nets"; : >"$fx/calls"; out="$(smoke_out)"
-if grep -q 'OK    mpdash-fw: 6 jump rules' <<<"$out" && grep -q 'OK    every network of mpdash on a br-mpd\* bridge' <<<"$out" \
+if grep -q 'OK    mpdash-fw: 18 jump rules' <<<"$out" && grep -q 'OK    every network of mpdash on a br-mpd\* bridge' <<<"$out" \
    && grep -q 'OK    isolation: from worker no host listener answers (.*172.30.0.1:22.*192.0.2.10:9101.*)' <<<"$out" \
    && grep -q 'OK    isolation: from api no host listener answers' <<<"$out" \
    && grep -q 'OK    isolation: from bot no host listener answers (.*172.30.0.1:22.*192.0.2.10:9101.*)' <<<"$out" \

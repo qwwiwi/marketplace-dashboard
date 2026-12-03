@@ -3,7 +3,7 @@
 import postgres from 'postgres';
 import { inject } from 'vitest';
 
-import { connect, issueApiKey, type Sql } from '@mpdash/queries';
+import { connect, decideDevice, issueApiKey, lookupUserCode, pollDeviceToken, type Sql, startDeviceAuth } from '@mpdash/queries';
 
 import { type ApiDeps, createApi } from '../src/app.ts';
 import { setLogSink } from '../src/log.ts';
@@ -11,6 +11,9 @@ import { setLogSink } from '../src/log.ts';
 /** Fixed "now": Friday 2026-11-27 12:00 MSK. Yesterday = 2026-11-26, week = 11-20..11-26. */
 export const NOW = new Date('2026-11-27T09:00:00Z');
 export const OWNER = 'owner@test.invalid';
+/** GoTrue user ids of the fixture users (app.allowed_user.auth_user_id, 0018): device keys belong to them. */
+export const OWNER_ID = '11111111-1111-4111-8111-111111111111';
+export const SELLER_ID = '22222222-2222-4222-8222-222222222222';
 
 export interface TestDb {
   read: Sql;
@@ -64,13 +67,16 @@ export async function seed(admin: Sql): Promise<void> {
     union all
     select d::date, 2, 3, 'ozon'::core.marketplace, 3, 1500, 2, 1000, 200, 20, 150, 2, 900, 100, 60, 800, 400, 250
     from generate_series('2026-11-13'::date, '2026-11-27'::date, interval '1 day') d;
+    update mart.product_day set orders_sum_buyer = orders_sum * 0.8;
     update mart.product_day set drr = round(ad_spend / nullif(orders_sum, 0), 4),
+      drr_buyer = round(ad_spend / nullif(orders_sum_buyer, 0), 4),
       drr_buyouts = round(ad_spend / nullif(buyouts_sum, 0), 4), margin_pct = round(margin / nullif(buyouts_sum, 0), 4);
 
-    insert into mart.account_day (day, account_id, marketplace, orders_qty, orders_sum, cancels_qty, buyouts_qty, buyouts_sum,
+    insert into mart.account_day (day, account_id, marketplace, orders_qty, orders_sum, orders_sum_buyer, cancels_qty, buyouts_qty, buyouts_sum,
       returns_qty, returns_sum, views, add_to_cart, ad_spend, ad_orders, ad_orders_sum, commission, logistics, payout,
       cogs, margin, ad_spend_unallocated)
-    select g.d::date, a.id, a.marketplace, coalesce(sum(p.orders_qty), 0), coalesce(sum(p.orders_sum), 0), 0,
+    select g.d::date, a.id, a.marketplace, coalesce(sum(p.orders_qty), 0), coalesce(sum(p.orders_sum), 0),
+           coalesce(sum(p.orders_sum_buyer), 0), 0,
            coalesce(sum(p.buyouts_qty), 0), coalesce(sum(p.buyouts_sum), 0), 0, 0, sum(p.views), sum(p.add_to_cart),
            coalesce(sum(p.ad_spend), 0) + case when a.id = 1 then 10 else 0 end, coalesce(sum(p.ad_orders), 0),
            coalesce(sum(p.ad_orders_sum), 0), coalesce(sum(p.commission), 0), coalesce(sum(p.logistics), 0),
@@ -83,35 +89,46 @@ export async function seed(admin: Sql): Promise<void> {
     left join mart.product_day p on p.day = g.d::date and p.account_id = a.id
     group by g.d, a.id, a.marketplace;
     update mart.account_day set drr = round(ad_spend / nullif(orders_sum, 0), 4),
+      drr_buyer = round(ad_spend / nullif(orders_sum_buyer, 0), 4),
       drr_buyouts = round(ad_spend / nullif(buyouts_sum, 0), 4), margin_pct = round(margin / nullif(buyouts_sum, 0), 4);
 
-    insert into mart.total_day (day, orders_qty, orders_sum, buyouts_qty, buyouts_sum, views, add_to_cart, ad_spend, ad_orders,
+    insert into mart.total_day (day, orders_qty, orders_sum, orders_sum_buyer, buyouts_qty, buyouts_sum, views, add_to_cart, ad_spend, ad_orders,
       ad_orders_sum, commission, logistics, payout, cogs, margin)
-    select day, sum(orders_qty), sum(orders_sum), sum(buyouts_qty), sum(buyouts_sum), sum(views), sum(add_to_cart),
+    select day, sum(orders_qty), sum(orders_sum), sum(orders_sum_buyer), sum(buyouts_qty), sum(buyouts_sum), sum(views), sum(add_to_cart),
            sum(ad_spend), sum(ad_orders), sum(ad_orders_sum), sum(commission), sum(logistics), sum(payout),
            case when bool_or(cogs is null) then null else sum(cogs) end,
            case when bool_or(margin is null) then null else sum(margin) end
     from mart.account_day group by day;
     update mart.total_day set drr = round(ad_spend / nullif(orders_sum, 0), 4),
+      drr_buyer = round(ad_spend / nullif(orders_sum_buyer, 0), 4),
       drr_buyouts = round(ad_spend / nullif(buyouts_sum, 0), 4), margin_pct = round(margin / nullif(buyouts_sum, 0), 4);
+    -- Every unit priced, as mart.recompute writes it (0022: a null counter = not recomputed).
+    update mart.product_day set orders_unpriced_qty = 0;
+    update mart.account_day set orders_unpriced_qty = 0;
+    update mart.total_day set orders_unpriced_qty = 0;
+    -- The financial report of both cabinets is loaded for every mart day (0026, 0028: the only
+    -- source of finance coverage; a test removes a row to make a day unreported).
+    insert into core.finance_day (account_id, day)
+    select a.id, d::date from core.account a, generate_series('2026-11-13'::date, '2026-11-27'::date, interval '1 day') d;
 
     -- Today vs yesterday up to 12:00 MSK: only the 08:00 MSK order of yesterday counts.
-    insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_buyer, status)
-    values (1, 'wb', 'y1', 1, '2026-11-26T05:00:00Z', 1, 500, 'ordered'),
-           (1, 'wb', 'y2', 1, '2026-11-26T12:00:00Z', 2, 900, 'ordered'),
-           (2, 'ozon', 'y3', 3, '2026-11-26T06:00:00Z', 1, 700, 'ordered');
+    insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_seller, price_buyer, status)
+    values (1, 'wb', 'y1', 1, '2026-11-26T05:00:00Z', 1, 500, 400, 'ordered'),
+           (1, 'wb', 'y2', 1, '2026-11-26T12:00:00Z', 2, 900, 720, 'ordered'),
+           (2, 'ozon', 'y3', 3, '2026-11-26T06:00:00Z', 1, 700, 560, 'ordered');
     -- Today's orders (period ending today is counted from core.order_line up to NOW on both
     -- sides): t1..t3 are also in mart (6 pcs, 2800), t4 came after the last mart recompute
     -- (08:03Z), t5 is after NOW and never counts. 11-20 rows: the previous period of
     -- 11-21..11-27 up to the same time (only w1 counts).
-    insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_buyer, status)
-    values (1, 'wb', 't1', 1, '2026-11-27T05:00:00Z', 2, 1000, 'ordered'),
-           (1, 'wb', 't2', 2, '2026-11-27T06:00:00Z', 1, 300, 'ordered'),
-           (2, 'ozon', 't3', 3, '2026-11-27T07:00:00Z', 3, 1500, 'ordered'),
-           (1, 'wb', 't4', 1, '2026-11-27T08:30:00Z', 1, 400, 'ordered'),
-           (1, 'wb', 't5', 1, '2026-11-27T10:00:00Z', 5, 9999, 'ordered'),
-           (1, 'wb', 'w1', 1, '2026-11-20T05:00:00Z', 1, 450, 'ordered'),
-           (1, 'wb', 'w2', 1, '2026-11-20T10:00:00Z', 1, 450, 'ordered');
+    -- t2 is WB priceWithDisc only (no order feed): the seller price all the same.
+    insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_seller, price_with_disc, price_buyer, status)
+    values (1, 'wb', 't1', 1, '2026-11-27T05:00:00Z', 2, 1000, 990, 800, 'ordered'),
+           (1, 'wb', 't2', 2, '2026-11-27T06:00:00Z', 1, null, 300, 240, 'ordered'),
+           (2, 'ozon', 't3', 3, '2026-11-27T07:00:00Z', 3, 1500, null, 1200, 'ordered'),
+           (1, 'wb', 't4', 1, '2026-11-27T08:30:00Z', 1, 400, null, 320, 'ordered'),
+           (1, 'wb', 't5', 1, '2026-11-27T10:00:00Z', 5, 9999, null, 9999, 'ordered'),
+           (1, 'wb', 'w1', 1, '2026-11-20T05:00:00Z', 1, 450, null, 360, 'ordered'),
+           (1, 'wb', 'w2', 1, '2026-11-20T10:00:00Z', 1, 450, null, 360, 'ordered');
 
     insert into core.ad_campaign (account_id, marketplace, campaign_id, name, type, status, payment_model)
     values (1, 'wb', 'c1', 'Кружки поиск', 'search', 'active', 'cpm'),
@@ -161,7 +178,8 @@ export async function seed(admin: Sql): Promise<void> {
     insert into ops.key_status (source, expires_at, checked_at)
     values ('wb', '2027-06-30T00:00:00Z', '2026-11-27T00:00:00Z'), ('ozon', '2026-12-05T00:00:00Z', '2026-11-27T00:00:00Z');
 
-    insert into app.allowed_user (email, role) values ('${OWNER}', 'owner'), ('seller@test.invalid', 'seller');
+    insert into app.allowed_user (email, role, auth_user_id)
+    values ('${OWNER}', 'owner', '${OWNER_ID}'), ('seller@test.invalid', 'seller', '${SELLER_ID}');
   `);
 }
 
@@ -215,4 +233,16 @@ export async function get(
     body = null;
   }
   return { status: res.status, body, text, headers: res.headers };
+}
+
+/** The whole device login through the real functions, as the web backend runs it. */
+export async function issueDeviceKey(t: Pick<TestDb, 'app'>, name: string): Promise<{ token: string; keyId: string }> {
+  const s = await startDeviceAuth(t.app, { clientId: 'mpdash-cli', clientName: name, scope: 'read', ip: '198.51.100.1' });
+  if (!s.ok) throw new Error(`start: ${s.error}`);
+  const l = await lookupUserCode(t.app, { userCode: s.userCode, actor: OWNER, actorId: OWNER_ID, ip: '198.51.100.2' });
+  if (!l.ok) throw new Error(`lookup: ${l.error}`);
+  await decideDevice(t.app, { id: l.device.id, nonce: l.nonce, actor: OWNER, actorId: OWNER_ID, approve: true, ip: '198.51.100.2', ack: true });
+  const p = await pollDeviceToken(t.app, s.deviceCode, '198.51.100.1');
+  if (!p.ok) throw new Error(`poll: ${p.error}`);
+  return { token: p.accessToken, keyId: p.keyId };
 }

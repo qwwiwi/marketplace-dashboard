@@ -1,4 +1,5 @@
 *.key
 .env
 secrets/
+upstream-map.local.json
 node_modules/

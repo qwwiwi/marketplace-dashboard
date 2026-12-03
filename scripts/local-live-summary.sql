@@ -29,6 +29,7 @@ select 'core.sale_event', count(*), min((event_at at time zone 'Europe/Moscow'):
 from core.sale_event
 union all select 'core.stock_snapshot', count(*), min(snapshot_date), max(snapshot_date) from core.stock_snapshot
 union all select 'core.finance_line', count(*), min(operation_date), max(operation_date) from core.finance_line
+union all select 'core.finance_day', count(*), min(day), max(day) from core.finance_day
 union all
 select 'core.ad_campaign', count(*), min((created_at at time zone 'Europe/Moscow')::date),
        max((created_at at time zone 'Europe/Moscow')::date)
@@ -50,6 +51,9 @@ from ops.sync_run
 union all select 'ops.sync_cursor', count(*), null, null from ops.sync_cursor
 union all select 'ops.backfill_task', count(*), min(window_from), max(window_to) from ops.backfill_task
 union all select 'ops.key_status', count(*), null, null from ops.key_status
+union all select 'ops.ingest_unit', count(*), min((fetched_at at time zone 'Europe/Moscow')::date),
+       max((fetched_at at time zone 'Europe/Moscow')::date) from ops.ingest_unit
+union all select 'ops.ingest_batch', count(*), null, null from ops.ingest_batch
 union all select 'ops.schema_migration', count(*), null, null from ops.schema_migration;
 
 \echo

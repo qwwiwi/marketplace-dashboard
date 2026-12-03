@@ -18,7 +18,7 @@ import {
   SummaryInput,
 } from '@mpdash/queries';
 
-import { parsePeriod, periodQuery } from '../src/lib/params.ts';
+import { parsePeriod, periodQuery, PICKER_PERIODS, pickerActive } from '../src/lib/params.ts';
 import { closeDb, get, NOW, seed, type TestDb, testApi, testDb, seedKeys } from './helpers.ts';
 
 let db: TestDb;
@@ -43,6 +43,8 @@ function sp(qs: string): Record<string, string> {
 describe('summary of the web app = GET /api/v1/summary', () => {
   it.each([
     [''],
+    ['period=week'],
+    ['period=90d&marketplace=wb'],
     ['period=day'],
     ['period=today'],
     ['period=month&marketplace=wb'],
@@ -53,8 +55,9 @@ describe('summary of the web app = GET /api/v1/summary', () => {
     const { state, error } = parsePeriod(sp(qs));
     expect(error).toBeNull();
     const web = await getSummary(db.app, SummaryInput.parse(state), { now: NOW });
-    // The picker's own link for this state must ask REST the same question.
-    const rest = await get(api, `/api/v1/summary${periodQuery(state)}`, { key });
+    // The picker's own link for this state must ask REST the same question; the period is
+    // spelled out, as REST defaults to the week and the cabinet to 30 days.
+    const rest = await get(api, `/api/v1/summary${periodQuery(state, { period: state.period })}`, { key });
     expect(rest.status, rest.text).toBe(200);
     const body = rest.body as { data: unknown; period: unknown; compare_period: unknown };
     expect(web.data).toEqual(body.data);
@@ -76,18 +79,36 @@ describe('ratios of integer counts', () => {
 });
 
 describe('period parameters', () => {
-  it('invalid input falls back to the week with a Russian message', () => {
-    expect(parsePeriod(sp('period=custom&from=2026-11-20'))).toMatchObject({ state: { period: 'week' }, error: expect.stringContaining('обе даты') });
+  it('invalid input falls back to 30 days with a Russian message', () => {
+    expect(parsePeriod(sp('period=custom&from=2026-11-20'))).toMatchObject({ state: { period: '30d' }, error: expect.stringContaining('обе даты') });
     expect(parsePeriod(sp('period=custom&from=2026-11-20&to=2026-11-10'))).toMatchObject({ error: expect.stringContaining('раньше') });
     expect(parsePeriod(sp('period=custom&from=2024-01-01&to=2026-01-01'))).toMatchObject({ error: expect.stringContaining('366') });
-    expect(parsePeriod(sp('period=day&from=2026-11-20'))).toMatchObject({ state: { period: 'week' } });
-    expect(parsePeriod(sp('period=year&marketplace=wb'))).toMatchObject({ state: { period: 'week', marketplace: 'wb' } });
+    expect(parsePeriod(sp('period=day&from=2026-11-20'))).toMatchObject({ state: { period: '30d' }, error: expect.stringContaining('показаны 30 дней') });
+    expect(parsePeriod(sp('period=year&marketplace=wb'))).toMatchObject({ state: { period: '30d', marketplace: 'wb' } });
+  });
+  it('periods «Неделя», «30 дней», «90 дней», 30 days by default; old links keep working', () => {
+    expect(PICKER_PERIODS.map((p) => [p.kind, p.label])).toEqual([
+      ['week', 'Неделя'],
+      ['30d', '30 дней'],
+      ['90d', '90 дней'],
+    ]);
+    expect(parsePeriod(sp('')).state).toEqual({ period: '30d', compare: true, marketplace: 'all' });
+    expect(parsePeriod(sp('period=90d')).state.period).toBe('90d');
+    expect(parsePeriod(sp('period=week')).state.period).toBe('week');
+    // An old link: the same 30 days, «30 дней» is the active option.
+    expect(parsePeriod(sp('period=month')).state.period).toBe('month');
+    expect(pickerActive('month', '30d')).toBe(true);
+    expect(pickerActive('30d', '30d')).toBe(true);
+    expect(pickerActive('week', '30d')).toBe(false);
+    expect(pickerActive('day', 'week')).toBe(false);
   });
   it('dates without a kind mean a custom range (the GET form)', () => {
     expect(parsePeriod(sp('from=2026-11-01&to=2026-11-07')).state).toMatchObject({ period: 'custom', from: '2026-11-01', to: '2026-11-07' });
   });
   it('links keep only non-default keys', () => {
-    expect(periodQuery({ period: 'week', compare: true, marketplace: 'all' })).toBe('');
+    expect(periodQuery({ period: '30d', compare: true, marketplace: 'all' })).toBe('');
+    expect(periodQuery({ period: 'week', compare: true, marketplace: 'all' })).toBe('?period=week');
+    expect(periodQuery({ period: '90d', compare: true, marketplace: 'all' })).toBe('?period=90d');
     expect(periodQuery({ period: 'custom', from: '2026-11-01', to: '2026-11-07', compare: false, marketplace: 'ozon' })).toBe(
       '?period=custom&from=2026-11-01&to=2026-11-07&compare=false&marketplace=ozon',
     );

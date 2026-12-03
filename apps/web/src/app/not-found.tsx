@@ -3,6 +3,8 @@ import { connection } from 'next/server';
 
 import { brand } from '@mpdash/queries/brand';
 
+import { LogoMark } from '@/components/logo.tsx';
+
 // Rendered per request (not prerendered), so its scripts get the CSP nonce of the proxy.
 export default async function NotFound() {
   await connection();
@@ -10,7 +12,7 @@ export default async function NotFound() {
     <main className="auth-wrap">
       <div className="auth-card">
         <div className="auth-logo">
-          <img src="/brand/icon-112.png" width={56} height={56} alt="" />
+          <LogoMark size={56} />
           <b>{brand.name}</b>
         </div>
         <h1>Страница не найдена</h1>

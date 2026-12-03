@@ -162,6 +162,13 @@ fi
 step "shared-host variant deploy/shared: compose rules, scripts on a fake host, Caddy routes"
 if deploy/shared/tests/test-compose-static.sh; then pass "test-compose-static"; else fail "test-compose-static"; fi
 if deploy/shared/tests/test-shared-scripts.sh; then pass "test-shared-scripts"; else fail "test-shared-scripts"; fi
+if deploy/shared/tests/test-default-identical.sh; then pass "test-default-identical (an install without MPDASH_INSTANCE keeps every name, port and file)"; else fail "test-default-identical"; fi
+if deploy/shared/tests/test-instances.sh; then pass "test-instances (second install on one host, demo)"; else fail "test-instances"; fi
+if deploy/shared/tests/test-marketplaces.sh; then pass "test-marketplaces (MPDASH_MARKETPLACES: keys, checks, one list for all services)"; else fail "test-marketplaces"; fi
+if deploy/shared/tests/test-ozon-ingest.sh; then pass "test-ozon-ingest (MPDASH_OZON_SOURCE=ingest: no keys, no way out, read-only outbox)"; else fail "test-ozon-ingest"; fi
+if deploy/shared/tests/test-demo-to-ingest.sh; then pass "test-demo-to-ingest (a live demo goes over to collected data and back)"; else fail "test-demo-to-ingest"; fi
+if deploy/shared/tests/test-switch-safety.sh; then pass "test-switch-safety (the switch demo <-> real data while something goes wrong)"; else fail "test-switch-safety"; fi
+if deploy/shared/tests/test-install-safety.sh; then pass "test-install-safety (foreign projects on the host, killed installs, boot without the code)"; else fail "test-install-safety"; fi
 # Ubuntu 24.04 packages Caddy 2.6.2: mpdash.caddy is adapted and routed on exactly that version
 # (official release, pinned sha256, cached by deploy/shared/tests/caddy-pinned.sh).
 if caddy262="$(deploy/shared/tests/caddy-pinned.sh)"; then
@@ -174,13 +181,29 @@ if caddy262="$(deploy/shared/tests/caddy-pinned.sh)"; then
   else
     fail "mpdash.caddy: caddy 2.6.2 adapt / fmt"
   fi
+  # Two instances under one Caddyfile, as caddy-add.sh renders them: no snippet or site twice.
+  mkdir -p "$mpdash_site_tmp/srv/mpdash-shop2/secrets" "$mpdash_site_tmp/sites"
+  printf 'MPDASH_WEB_DOMAIN=shop2.example.com\nMPDASH_MCP_DOMAIN=shop2-mcp.example.com\n' >"$mpdash_site_tmp/srv/mpdash-shop2/secrets/stack.env"
+  mv "$mpdash_site_tmp/mpdash.caddy" "$mpdash_site_tmp/mpdash-edge.secret" "$mpdash_site_tmp/sites/"
+  printf 'header_up X-Mpdash-Edge check2\n' >"$mpdash_site_tmp/sites/mpdash-shop2-edge.secret"
+  printf 'import sites/*.caddy\n' >"$mpdash_site_tmp/Caddyfile"
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  if MPDASH_SRV_DIR="$mpdash_site_tmp/srv" MPDASH_SYSTEMD_DIR="$mpdash_site_tmp" MPDASH_INSTANCE=shop2 MPDASH_PORT_BASE=18310 \
+       bash -c 'source deploy/shared/lib.sh && render_caddy_site "$1"' _ "$mpdash_site_tmp/sites/mpdash-shop2.caddy" \
+     && "$caddy262" adapt --config "$mpdash_site_tmp/Caddyfile" --adapter caddyfile >"$mpdash_site_tmp/two.json" 2>/dev/null \
+     && grep -q '127.0.0.1:18313' "$mpdash_site_tmp/two.json" && grep -q '127.0.0.1:18303' "$mpdash_site_tmp/two.json"; then
+    pass "two instances in one Caddyfile: caddy 2.6.2 adapt"
+  else
+    fail "two instances in one Caddyfile: caddy 2.6.2 adapt"
+  fi
   rm -rf "$mpdash_site_tmp"
   if MPDASH_CADDY_BIN="$caddy262" deploy/shared/tests/test-mpdash-caddy-routes.sh; then pass "test-mpdash-caddy-routes (caddy 2.6.2)"; else fail "test-mpdash-caddy-routes (caddy 2.6.2)"; fi
 else
   fail "pinned Caddy 2.6.2 not available (deploy/shared/tests/caddy-pinned.sh) – mpdash.caddy untested on the packaged version"
 fi
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-  if MPDASH_APP_TAG=check docker compose -f deploy/shared/compose.yml --env-file deploy/shared/env.example config --quiet; then
+  if MPDASH_APP_TAG=check docker compose -f deploy/shared/compose.yml --env-file deploy/shared/env.example config --quiet \
+     && MPDASH_APP_TAG=check MPDASH_OUTBOX_GID=1 MPDASH_OUTBOX_HOST_DIR=/tmp docker compose -f deploy/shared/compose.yml -f deploy/shared/compose.ingest.yml --env-file deploy/shared/env.example config --quiet; then
     pass "docker compose config (deploy/shared)"
   else
     fail "docker compose config (deploy/shared)"
@@ -229,6 +252,13 @@ else
   skip "node not installed – local live run"
 fi
 
+step "upstream port script (temporary repositories, no network)"
+if command -v node >/dev/null 2>&1; then
+  if scripts/tests/test-upstream-port.sh; then pass "test-upstream-port"; else fail "test-upstream-port"; fi
+else
+  skip "node not installed – upstream port script"
+fi
+
 step "queries + REST API: typecheck, openapi.yaml = generation, integration tests (temporary Postgres 17)"
 if command -v node >/dev/null 2>&1; then
   api_ok=1
@@ -272,6 +302,15 @@ if command -v node >/dev/null 2>&1 && [ -d node_modules ]; then
   if (cd apps/bot && ../../node_modules/.bin/vitest run); then pass "bot tests"; else fail "bot tests"; fi
 else
   fail "node or node_modules missing – bot checks"
+fi
+
+step "CLI mpdash: typecheck, unit tests (stand-in cabinet), apps/web/src/lib/cli-source.ts = build of src/mpdash.ts"
+if command -v node >/dev/null 2>&1 && [ -d node_modules ]; then
+  if ./node_modules/.bin/tsc --noEmit -p apps/cli/tsconfig.json; then pass "cli typecheck (strict)"; else fail "cli typecheck"; fi
+  if node apps/cli/build.ts --check; then pass "apps/web/src/lib/cli-source.ts matches the build"; else fail "cli-source.ts differs (run: node apps/cli/build.ts)"; fi
+  if (cd apps/cli && ../../node_modules/.bin/vitest run); then pass "cli tests"; else fail "cli tests"; fi
+else
+  fail "node or node_modules missing – cli checks"
 fi
 
 step "web: typecheck, integration tests (auth gate, consent, summary = REST), build, bundle without secrets, e2e"

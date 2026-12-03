@@ -10,6 +10,7 @@ import { createRemoteJWKSet, errors, type JWTVerifyGetKey, jwtVerify } from 'jos
 import { z } from 'zod';
 
 import type { Db } from '@mpdash/queries';
+import { marketplaceShortNames } from '@mpdash/queries/marketplaces';
 
 export const SCOPES = ['openid', 'email'] as const;
 
@@ -17,12 +18,22 @@ export interface McpPrincipal {
   userId: string;
   email: string;
   clientId: string;
+  /** Key of the device login (device.ts); absent for an OAuth token. */
+  keyId?: string;
+  /** Device name of that key (the journal shows it). */
+  name?: string;
+}
+
+/** A refused key that exists in the database: the journal records the refusal under its name. */
+export interface SeenKey {
+  keyId: string;
+  name: string;
 }
 
 export type TokenCheck =
   | { ok: true; principal: McpPrincipal }
-  | { ok: false; status: 401; error: 'invalid_token'; description: string }
-  | { ok: false; status: 403; error: 'access_denied'; description: string }
+  | { ok: false; status: 401; error: 'invalid_token'; description: string; seen?: SeenKey }
+  | { ok: false; status: 403; error: 'access_denied'; description: string; seen?: SeenKey }
   | { ok: false; status: 503; error: 'temporarily_unavailable'; description: string };
 
 export type TokenVerifier = (token: string) => Promise<TokenCheck>;
@@ -140,7 +151,7 @@ export function protectedResourceMetadata(o: { resource: string; issuer: string;
     authorization_servers: [o.issuer],
     scopes_supported: [...SCOPES],
     bearer_methods_supported: ['header'],
-    resource_name: 'Marketplace analytics (WB + Ozon), read-only',
+    resource_name: `Marketplace analytics (${marketplaceShortNames(' + ')}), read-only`,
     resource_documentation: o.docs,
   };
 }

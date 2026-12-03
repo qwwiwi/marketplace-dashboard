@@ -14,4 +14,9 @@ regexes = [
   '''MPDASH_EDGE_SECRET=0123456789abcdef0123456789abcdef''',
   '''dGhlIHNhbXBsZSBub25jZQ==''',
   '''SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',
+  '''api_key=hunter2''',
+  # Checksums of migrations (apps/worker/test/upgrade-path.test.ts)
+  '''12cf478c1b1ea6999184245240a45fa88aeeb7325cb662f2f4bd86ddd9b55fee''',
+  '''5749e48dee8d92610b080462e2245423786a77a0c63e627256d42a829f4e0ed9''',
+  '''dc233e2876ea81daa7e3ffb8a2eed98f110bee4672da821e513d891cd2e32e12''',
 ]

@@ -2,34 +2,85 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 
-import { FINANCE_TITLES, mskDate, QueryError } from '@mpdash/queries';
+import { buyoutsUnknownOn, FINANCE_TITLES, mskDate, QueryError } from '@mpdash/queries';
+import { ONLY_MARKETPLACE, perMarketplace } from '@mpdash/queries/marketplaces';
 
-import { LineChart } from '@/components/charts.tsx';
 import { ResultHaptic } from '@/components/haptics.tsx';
-import { ErrorNotice, PeriodCaption, Tile } from '@/components/metric.tsx';
+import { BackLink } from '@/components/list-return.tsx';
+import { Hint } from '@/components/hint.tsx';
+import { Delta, ErrorNotice, PeriodHint, Tile } from '@/components/metric.tsx';
+import { NO_AD_REPORT } from '@/components/missing-ad-report.tsx';
 import { PeriodPicker } from '@/components/period-picker.tsx';
-import { loadDaily, loadItems, loadProduct } from '@/lib/data.ts';
-import { day, int, mpName, mskDateTime, pct, rub, rub2 } from '@/lib/format.ts';
+import { MpBadge, Thumb, WarehouseName } from '@/components/product.tsx';
+import { ProductActions } from '@/components/product-actions.tsx';
+import { ProductChart } from '@/components/product-chart.tsx';
+import { loadDaily, loadDaysOfStock, loadItems, loadPhotos, loadProduct } from '@/lib/data.ts';
+import { day, stockDays, fin, int, mpName, mskDateTime, mskDateTimeMsk, NO_DATA, pct, rub, rub2 } from '@/lib/format.ts';
+import { accrualsNote, historyNotes } from '@/lib/data-start.ts';
 import { enumParam, parsePeriod, periodQuery, type SearchParams } from '@/lib/params.ts';
 import { requireAllowed } from '@/lib/session.ts';
+import { articlesOf } from '@/lib/articles.ts';
+import { campaignHref, campaignTitle } from '@/lib/ads-dashboard.ts';
+import { PARTIAL, unpricedNote } from '@/lib/unpriced-note.ts';
 
 import { createItemForCard, linkCard, saveCost } from './actions.ts';
 
 export const metadata: Metadata = { title: 'Карточка товара' };
 
+/**
+ * The words of «Себестоимость». A cost belongs to a product (app.item) that cards share. With
+ * both marketplaces it pairs the WB and Ozon cards; with one there is no pair to speak of.
+ */
+const WORDS = ONLY_MARKETPLACE
+  ? {
+      section: 'Себестоимость',
+      linked: 'Карточка добавлена к товару.',
+      unlinked: 'Карточка убрана из товара.',
+      linkInvalid: 'Выберите товар из списка.',
+      skuTaken: 'Такой артикул уже есть у другого товара – выберите его в списке.',
+      item: 'Товар',
+      noItem: 'Себестоимость вводится для товара: создайте его из этой карточки или выберите из списка.',
+      pick: 'Товар с общей себестоимостью',
+      none: 'Не выбран',
+      save: 'Сохранить выбор',
+      newItem: 'Новый товар',
+      create: 'Создать товар',
+    }
+  : {
+      section: 'Себестоимость и связка WB – Ozon',
+      linked: 'Карточка привязана к товару.',
+      unlinked: 'Связка снята.',
+      linkInvalid: 'Выберите товар для связки.',
+      skuTaken: 'Такой артикул уже есть у другого товара – выберите его в списке связки.',
+      item: 'Единый товар',
+      noItem: 'Карточка не связана с единым товаром. Себестоимость вводится для единого товара.',
+      pick: 'Связать с товаром',
+      none: 'Без связки',
+      save: 'Сохранить связку',
+      newItem: 'Новый единый товар',
+      create: 'Создать и связать',
+    };
+
 const MESSAGES = {
   cost_saved: { ok: true, text: 'Себестоимость сохранена. В марже она появится после следующего пересчёта витрин.' },
-  linked: { ok: true, text: 'Карточка привязана к товару.' },
-  unlinked: { ok: true, text: 'Связка снята.' },
+  linked: { ok: true, text: WORDS.linked },
+  unlinked: { ok: true, text: WORDS.unlinked },
   cost_invalid: { ok: false, text: 'Проверьте дату и себестоимость: число больше нуля, не больше двух знаков после запятой.' },
   item_invalid: { ok: false, text: 'Укажите название товара.' },
-  link_invalid: { ok: false, text: 'Выберите товар для связки.' },
-  sku_taken: { ok: false, text: 'Такой артикул уже есть у другого товара – выберите его в списке связки.' },
+  link_invalid: { ok: false, text: WORDS.linkInvalid },
+  sku_taken: { ok: false, text: WORDS.skuTaken },
   not_found: { ok: false, text: 'Товар не найден.' },
   failed: { ok: false, text: 'Не удалось сохранить. Попробуйте ещё раз.' },
 } as const;
 
 const MSG_KEYS = Object.keys(MESSAGES) as (keyof typeof MESSAGES)[];
+
+/** No campaigns of the product: «нет» only when the statistics of the whole period are loaded. */
+const NO_CAMPAIGNS = {
+  full: 'Нет рекламы за период.',
+  partial: 'Рекламные отчёты загружены не за все дни периода: была ли реклама в остальные дни, неизвестно.',
+  none: NO_AD_REPORT,
+} as const;
 
 function financeTitle(category: string): string {
   const titles: Record<string, string> = FINANCE_TITLES;
@@ -49,11 +100,13 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
   let card: Awaited<ReturnType<typeof loadProduct>>;
   let daily: Awaited<ReturnType<typeof loadDaily>>;
   let items: Awaited<ReturnType<typeof loadItems>>;
+  let photos: Awaited<ReturnType<typeof loadPhotos>>;
   try {
-    [card, daily, items] = await Promise.all([
+    [card, daily, items, photos] = await Promise.all([
       loadProduct(state, id),
-      loadDaily({ ...state, compare: false }, ['orders_sum', 'buyouts_sum'], id),
+      loadDaily({ ...state, compare: false }, ['orders_sum', 'orders_qty', 'buyouts_sum', 'buyouts_qty'], id),
       loadItems(),
+      loadPhotos([id]),
     ]);
   } catch (e) {
     if (e instanceof QueryError && e.code === 'not_found') notFound();
@@ -68,52 +121,129 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
   const days = daily.data.series.map((x) => x.day);
   const now = new Date();
   const today = mskDate(now);
+  // One more figure of the list; without it the card is still whole.
+  const daysOfStock = await loadDaysOfStock(state, id, p.external_id).catch(() => null);
+
+  const ordersNote = unpricedNote(m.orders_unpriced_qty, m.orders_qty);
+  const buyoutsNote = d.buyouts_incomplete ? PARTIAL : unpricedNote(m.buyouts_unpriced_qty, m.buyouts_qty, 'buyouts');
+  // The previous period by its own units.
+  const prevOrdersNote = unpricedNote(prev?.orders_unpriced_qty, prev?.orders_qty) || undefined;
+  const prevUnknown = prev?.buyouts_qty === null;
+  const prevBuyoutsNote = prevUnknown ? PARTIAL : unpricedNote(prev?.buyouts_unpriced_qty, prev?.buyouts_qty, 'buyouts') || undefined;
+  const notes = card.period ? historyNotes(d.history_from, [p.marketplace], card.period.from, card.compare_period?.from ?? null) : [];
+  if (d.buyouts_incomplete) notes.push(accrualsNote(d.accruals_loaded));
+  // «Маржа до себестоимости» needs the payout: none without the finance report.
+  const beforeCost = m.payout !== null && m.ad_spend !== null ? m.payout - m.ad_spend : null;
 
   return (
     <>
-      <div className="page-head">
-        <h1>{p.title ?? `Товар ${p.external_id}`}</h1>
-        <span className="sub">
-          {mpName(p.marketplace)} · артикул {p.offer_id ?? '–'} · ID {p.external_id}
-          {p.is_archived ? ' · в архиве' : ''}
-        </span>
+      <BackLink fallback={`/products${periodQuery(state)}`} label="Все товары" />
+      <div className="product-head">
+        <Thumb url={photos.get(id)} />
+        <div className="page-head">
+          <h1>
+            {p.title ?? `Товар ${p.external_id}`}
+            <PeriodHint env={card} about={`Заказы – по предельной цене (цене продавца до ${perMarketplace({ wb: 'СПП и ' })}скидок), выкупы – по цене покупателя.`} />
+          </h1>
+          <span className="sub">
+            <MpBadge marketplace={p.marketplace} />
+            {p.is_archived ? ' · в архиве' : ''}
+          </span>
+          <ProductActions articles={articlesOf(p)} url={p.public_url} marketplace={p.marketplace} />
+        </div>
       </div>
-      <p className="small">
-        <Link href={`/products${periodQuery(state)}`} prefetch={false}>
-          ← Все товары
-        </Link>{' '}
-        <PeriodCaption env={card} />
-      </p>
-      <PeriodPicker path={`/products/${id}`} state={state} showMarketplace={false} />
+      <PeriodPicker range={card.period ?? null} today={today} path={`/products/${id}`} state={state} showMarketplace={false} />
       {error ? <p className="notice">{error}</p> : null}
+      {notes.map((n) => (
+        <p key={n} className="small data-note">
+          {n}
+        </p>
+      ))}
 
       <div className="tiles">
-        <Tile label="Заказы, ₽" value={rub(m.orders_sum)} change={c ? c.orders_sum : undefined} previous={prev ? rub(prev.orders_sum) : null} />
+        <Tile label="Заказы, ₽" value={rub(m.orders_sum)} change={c ? c.orders_sum : undefined} previous={prev ? rub(prev.orders_sum) : null} previousNote={prevOrdersNote} note={ordersNote || undefined} />
         <Tile label="Заказы, шт" value={int(m.orders_qty)} change={c ? c.orders_qty : undefined} previous={prev ? int(prev.orders_qty) : null} />
-        <Tile label="Выкупы, ₽" value={rub(m.buyouts_sum)} change={c ? c.buyouts_sum : undefined} previous={prev ? rub(prev.buyouts_sum) : null} />
-        <Tile label="Процент выкупа" value={pct(m.buyout_rate)} change={c ? c.buyout_rate : undefined} previous={prev ? pct(prev.buyout_rate) : null} />
+        <Tile
+          label="Выкупы, ₽"
+          value={rub(m.buyouts_sum)}
+          change={c ? c.buyouts_sum : undefined}
+          previous={prev ? rub(prev.buyouts_sum) : null}
+          previousNote={prevBuyoutsNote}
+          note={buyoutsNote || undefined}
+        />
+        <Tile
+          label="Процент выкупа"
+          value={pct(m.buyout_rate)}
+          change={c ? c.buyout_rate : undefined}
+          previous={prev ? pct(prev.buyout_rate) : null}
+          previousNote={prevUnknown ? PARTIAL : undefined}
+          note={d.buyouts_incomplete ? PARTIAL : undefined}
+        />
         <Tile label="Реклама" value={rub(m.ad_spend)} change={c ? c.ad_spend : undefined} higherIsBetter={false} previous={prev ? rub(prev.ad_spend) : null} />
-        <Tile label="ДРР" value={pct(m.drr)} change={c ? c.drr : undefined} higherIsBetter={false} previous={prev ? pct(prev.drr) : null} />
-        <Tile label="К перечислению" value={rub(m.payout)} change={c ? c.payout : undefined} previous={prev ? rub(prev.payout) : null} />
+        <Tile label="ДРР" value={pct(m.drr)} change={c ? c.drr : undefined} higherIsBetter={false} previous={prev ? pct(prev.drr) : null} note={(m.drr !== null || ordersNote === PARTIAL ? ordersNote : '') || undefined} />
+        <Tile
+          label="К перечислению"
+          value={fin(m.payout, d.finance_incomplete)}
+          change={c ? c.payout : undefined}
+          previous={prev ? fin(prev.payout) : null}
+          note={m.payout === null ? (d.finance_incomplete ? 'Финансовый отчёт есть не за все дни периода' : 'Нет финансового отчёта за период') : undefined}
+        />
         <Tile
           label={m.margin === null ? 'Маржа до себестоимости' : 'Маржа'}
-          value={m.margin === null ? rub(m.payout !== null && m.ad_spend !== null ? m.payout - m.ad_spend : null) : rub(m.margin)}
-          note={m.margin === null ? 'Нет себестоимости за весь период' : `Маржа, %: ${pct(m.margin_pct)}`}
+          value={m.margin === null ? (m.payout === null ? fin(null, d.finance_incomplete) : rub(beforeCost)) : rub(m.margin)}
+          note={
+            m.payout === null
+              ? d.finance_incomplete
+                ? 'Финансовый отчёт есть не за все дни: маржу не посчитать'
+                : 'Нет финансового отчёта: маржу не посчитать'
+              : m.margin === null
+                ? 'Нет себестоимости за весь период'
+                : `Маржа, %: ${m.margin_pct === null && buyoutsNote === PARTIAL ? PARTIAL : pct(m.margin_pct)}`
+          }
         />
       </div>
 
       <div className="grid">
+        <section className="card span-12 all-metrics">
+          <h2>Ещё показатели за период</h2>
+          <dl className="kv">
+            {(
+              [
+                ['Выкупы, шт', d.buyouts_incomplete ? PARTIAL : int(m.buyouts_qty)],
+                ['Комиссия', fin(m.commission, d.finance_incomplete)],
+                ['Логистика', fin(m.logistics, d.finance_incomplete)],
+                ['Себестоимость', d.buyouts_incomplete ? PARTIAL : rub(m.cogs)],
+                ['Маржа, %', m.payout === null ? fin(null, d.finance_incomplete) : m.margin_pct === null && buyoutsNote === PARTIAL ? PARTIAL : pct(m.margin_pct)],
+                ['Остаток, шт', d.stocks.total_available === null ? NO_DATA : int(d.stocks.total_available)],
+                ['Дней до нуля', stockDays(daysOfStock)],
+                // Asked for, but the previous period starts before the history: say so, no number.
+                ...(state.compare ? [['Заказы, изм.', c ? <Delta key="delta" change={c.orders_sum} /> : 'без сравнения'] as const] : []),
+              ] as const
+            ).map(([label, value]) => (
+              <div key={label} className="kv-row">
+                <dt>{label}</dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
         <section className="card span-6">
-          <h2>Заказы и выкупы по дням, ₽</h2>
-          <LineChart
-            title="Заказы и выкупы товара по дням, рубли"
+          <h2>
+            Заказы и выкупы по дням, ₽
+            <Hint text="Заказы – сумма по предельной цене по дате заказа, выкупы – по цене покупателя по дате выкупа. Дни по МСК." />
+          </h2>
+          {buyoutsNote ? <p className="small data-note">Выкупы: {buyoutsNote}</p> : null}
+          <ProductChart
             days={days}
-            unit="rub"
-            fmt={rub}
-            series={[
-              { label: 'Заказы', values: daily.data.series.map((x) => x.values.orders_sum ?? null) },
-              { label: 'Выкупы', values: daily.data.series.map((x) => x.values.buyouts_sum ?? null) },
-            ]}
+            unknownBuyouts={d.buyouts_incomplete}
+            orders={{
+              values: daily.data.series.map((x) => x.values.orders_sum ?? null),
+              notes: daily.data.series.map((x) => unpricedNote(x.orders_unpriced_qty, x.values.orders_qty)),
+            }}
+            buyouts={{
+              values: daily.data.series.map((x) => x.values.buyouts_sum ?? null),
+              notes: daily.data.series.map((x) => (buyoutsUnknownOn(x) ? PARTIAL : unpricedNote(x.buyouts_unpriced_qty, x.values.buyouts_qty, 'buyouts'))),
+            }}
           />
         </section>
         <section className="card span-6">
@@ -136,13 +266,18 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
             <div>
               <span className="muted small">Выкупы</span>
               <b>{int(d.funnel.buyouts_qty)}</b>
-              <span className="muted small">{pct(d.funnel.buyout_rate)} от заказов</span>
+              <span className="muted small">{d.buyouts_incomplete ? PARTIAL : `${pct(d.funnel.buyout_rate)} от заказов`}</span>
             </div>
           </div>
           <h3 className="mt">
             Удержания и начисления
           </h3>
-          {d.finance.length === 0 ? (
+          {d.finance === null ? (
+            // The report is not loaded for every day: the lines of the other days are not the period's.
+            <p className="muted small">
+              {d.finance_incomplete ? 'Финансовый отчёт есть не за все дни периода – неполные данные.' : 'Нет финансового отчёта за период.'}
+            </p>
+          ) : d.finance.length === 0 ? (
             <p className="muted small">Нет строк финансового отчёта за период.</p>
           ) : (
             <dl className="kv">
@@ -160,7 +295,7 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
           <div className="card-head">
             <h2>Остатки по складам</h2>
             <span className="muted small">
-              всего {int(d.stocks.total_available)} шт · {day(d.stocks.snapshot_date)}
+              {d.stocks.total_available === null ? 'снимка остатков нет' : `всего ${int(d.stocks.total_available)} шт · обновлено ${mskDateTimeMsk(d.stocks.snapshot_at)}`}
             </span>
           </div>
           {d.stocks.warehouses.length === 0 ? (
@@ -178,11 +313,11 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
                 </thead>
                 <tbody>
                   {d.stocks.warehouses.map((w) => (
-                    <tr key={w.warehouse}>
-                      <td className="tag">{w.warehouse}</td>
-                      <td>{int(w.available)}</td>
-                      <td>{int(w.in_way_to_client)}</td>
-                      <td>{int(w.in_way_from_client)}</td>
+                    <tr key={`${w.seller_warehouse}-${w.warehouse}`}>
+                      <td className="tag head"><WarehouseName w={w} /></td>
+                      <td data-label="Доступно">{int(w.available)}</td>
+                      <td data-label="К покупателю">{int(w.in_way_to_client)}</td>
+                      <td data-label="От покупателя">{int(w.in_way_from_client)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -194,9 +329,9 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
         <section className="card span-6">
           <h2>Кампании товара</h2>
           {d.campaigns.length === 0 ? (
-            <p className="muted small">Нет рекламы за период.</p>
+            <p className="muted small">{NO_CAMPAIGNS[d.ads_coverage]}</p>
           ) : (
-            <div className="table-wrap">
+            <div className="table-wrap" tabIndex={0} role="region" aria-label="Кампании товара">
               <table>
                 <thead>
                   <tr>
@@ -210,15 +345,18 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
                 <tbody>
                   {d.campaigns.map((k) => (
                     <tr key={`${k.marketplace}-${k.campaign_id}`}>
-                      <td className="text">
-                        <Link href={`/ads/${k.marketplace}/${encodeURIComponent(k.campaign_id)}${periodQuery(state)}`} prefetch={false} data-haptic="selection">
-                          {k.name ?? `Кампания ${k.campaign_id}`}
+                      <td className="text head">
+                        <Link href={campaignHref({ ...k, account_id: p.account_id }, periodQuery(state))} prefetch={false} data-haptic="selection">
+                          {campaignTitle(k.name, k.campaign_id)}
                         </Link>
                       </td>
-                      <td>{rub(k.spend)}</td>
-                      <td>{int(k.clicks)}</td>
-                      <td>{int(k.orders)}</td>
-                      <td>{rub(k.orders_amount)}</td>
+                      <td data-label="Расход">{rub(k.spend)}</td>
+                      <td data-label="Клики">{int(k.clicks)}</td>
+                      <td data-label="Заказы">{int(k.orders)}</td>
+                      <td data-label="Сумма заказов">
+                        {rub(k.orders_sum)}
+                        {k.orders_unpriced_qty ? <div className="muted small">{unpricedNote(k.orders_unpriced_qty, k.orders)}</div> : null}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -230,12 +368,14 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
         <section className="card span-12">
           <div className="card-head">
             <h2>Отзывы</h2>
-            <span className="muted small">
-              всего {int(d.reviews.count)} · средняя оценка {d.reviews.avg_rating === null ? '–' : d.reviews.avg_rating.toFixed(1).replace('.', ',')}
-            </span>
+            {d.reviews.collected ? (
+              <span className="muted small">
+                всего {int(d.reviews.count)} · средняя оценка {d.reviews.avg_rating === null ? '–' : d.reviews.avg_rating.toFixed(1).replace('.', ',')}
+              </span>
+            ) : null}
           </div>
           {d.reviews.latest.length === 0 ? (
-            <p className="muted small">Отзывов нет.</p>
+            <p className="muted small">{d.reviews.collected ? 'Отзывов нет.' : 'Отзывы для этого кабинета не подключены. Это не значит, что их нет.'}</p>
           ) : (
             d.reviews.latest.map((r) => (
               <div key={r.review_id} className="review">
@@ -250,7 +390,7 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
         </section>
 
         <section className="card span-12" id="manual">
-          <h2>Себестоимость и связка WB – Ozon</h2>
+          <h2>{WORDS.section}</h2>
           {msg ? (
             <p className={msg.ok ? 'ok-msg' : 'err-msg'} role="status">
               {msg.text}
@@ -261,7 +401,7 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
             <div className="split">
               <div className="form">
                 <p>
-                  Единый товар: <b>{item.name}</b>
+                  {WORDS.item}: <b>{item.name}</b>
                   {item.sku_code ? <span className="muted"> · {item.sku_code}</span> : null}
                 </p>
                 <p className="small muted">
@@ -305,15 +445,15 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
               </form>
             </div>
           ) : (
-            <p className="muted">Карточка не связана с единым товаром. Себестоимость вводится для единого товара.</p>
+            <p className="muted">{WORDS.noItem}</p>
           )}
           <div className="split">
             <form action={linkCard} className="form">
               <input type="hidden" name="product_id" value={id} />
               <label className="field">
-                Связать с товаром
+                {WORDS.pick}
                 <select name="item_id" defaultValue={p.item_id ?? 'none'}>
-                  <option value="none">Без связки</option>
+                  <option value="none">{WORDS.none}</option>
                   {items.map((i) => (
                     <option key={i.id} value={i.id}>
                       {i.name}
@@ -324,7 +464,7 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
               </label>
               <div>
                 <button type="submit" className="btn secondary" data-haptic="light" data-haptic-result="form">
-                  Сохранить связку
+                  {WORDS.save}
                 </button>
               </div>
             </form>
@@ -332,7 +472,7 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
               <form action={createItemForCard} className="form">
                 <input type="hidden" name="product_id" value={id} />
                 <label className="field">
-                  Новый единый товар
+                  {WORDS.newItem}
                   <input type="text" name="name" required maxLength={200} defaultValue={p.title ?? ''} />
                 </label>
                 <label className="field">
@@ -341,7 +481,7 @@ export default async function ProductPage({ params, searchParams }: { params: Pr
                 </label>
                 <div>
                   <button type="submit" className="btn secondary" data-haptic="light" data-haptic-result="form">
-                    Создать и связать
+                    {WORDS.create}
                   </button>
                 </div>
               </form>

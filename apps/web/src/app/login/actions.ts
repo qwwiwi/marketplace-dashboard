@@ -8,7 +8,7 @@ import { EDGE_HEADER, edgeAllowed } from '@mpdash/queries/edge';
 
 import { safeNextPath } from '@/lib/auth.ts';
 import { edgeSecret } from '@/lib/env.ts';
-import { clientKey, loginLimiter } from '@/lib/login-limit.ts';
+import { limiterKey, loginLimiter } from '@/lib/login-limit.ts';
 import { supabaseForRequest } from '@/lib/session.ts';
 
 export interface LoginState {
@@ -35,7 +35,7 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
   if (!edgeAllowed(edgeSecret(), h.get(EDGE_HEADER))) return { error: 'Сервис входа недоступен. Попробуйте позже.' };
   const limiter = loginLimiter();
   // Per client address and per account: guessing one password from many addresses is limited too.
-  const keys = [clientKey(h.get('x-forwarded-for')), `email:${p.data.email.toLowerCase()}`];
+  const keys = [limiterKey(h.get('x-forwarded-for')), `email:${p.data.email.toLowerCase()}`];
   if (!keys.every((k) => limiter.allowed(k, Date.now()))) return { error: 'Слишком много неудачных попыток. Попробуйте через 10 минут.' };
   const client = await supabaseForRequest();
   let failed = false;

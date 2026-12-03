@@ -55,9 +55,25 @@ export function ozDate(s: string): string {
  * A value without a currency is taken as RUB (ASSUMED, to confirm on the first live run).
  */
 export function ozRub(v: OzMoneyValue | null | undefined): bigint | null {
-  if (v === null || v === undefined) return null;
-  if (typeof v === 'number' || typeof v === 'string') return ozCents(v);
+  if (isForeign(v)) throw new WorkerError('bad_response');
+  return amountOf(v);
+}
+
+/**
+ * What a buyer pays. It comes in the BUYER's currency (an order from abroad beside the ones in
+ * RUB in one answer): then the price in roubles is unknown (null), and the rest of the order is not.
+ * Never for the seller's own money: that is ozRub.
+ */
+export function ozBuyerRub(v: OzMoneyValue | null | undefined): bigint | null {
+  return isForeign(v) ? null : amountOf(v);
+}
+
+function amountOf(v: OzMoneyValue | null | undefined): bigint | null {
+  return typeof v === 'object' && v !== null ? ozCents(v.amount ?? v.value) : ozCents(v);
+}
+
+function isForeign(v: OzMoneyValue | null | undefined): boolean {
+  if (typeof v !== 'object' || v === null) return false;
   const cur = (v.currency ?? v.currency_code ?? '').trim().toUpperCase();
-  if (cur !== '' && cur !== 'RUB') throw new WorkerError('bad_response');
-  return ozCents(v.amount ?? v.value ?? null);
+  return cur !== '' && cur !== 'RUB';
 }

@@ -2,7 +2,7 @@
 // ledger core.finance_line by category (seller sign: + accrual, − deduction).
 import { z } from 'zod';
 
-import { change, Change, type Ctx, type Envelope, envelope, wrap } from './common.ts';
+import { change, Change, type Ctx, type Envelope, envelope, scopeOf, wrap } from './common.ts';
 import type { Db } from './db.ts';
 import { periodFields, periodRefine, resolvePeriod } from './period.ts';
 import { num0, orNull } from './util.ts';
@@ -96,8 +96,9 @@ function totalsOf(rows: Row[]): z.infer<typeof Totals> {
 
 export async function getFinanceBreakdown(db: Db, input: FinanceInput, ctx: Ctx): Promise<Envelope<FinanceData>> {
   const p = resolvePeriod(input, input.compare, ctx.now);
-  const cur = await byCategory(db, p.from, p.to, input.marketplace);
-  const prev = p.compare ? await byCategory(db, p.compare.from, p.compare.to, input.marketplace) : null;
+  const mp = scopeOf(input.marketplace);
+  const cur = await byCategory(db, p.from, p.to, mp);
+  const prev = p.compare ? await byCategory(db, p.compare.from, p.compare.to, mp) : null;
   const curMap = new Map(cur.map((r) => [r.category, r]));
   const prevMap = new Map((prev ?? []).map((r) => [r.category, r]));
   const categories = FINANCE_CATEGORIES.filter((c) => curMap.has(c) || prevMap.has(c)).map((c) => {

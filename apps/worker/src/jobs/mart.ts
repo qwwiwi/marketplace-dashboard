@@ -3,14 +3,34 @@
 // deleted, changed rows are upserted with an is-distinct check – a repeat writes nothing
 // (rows_upserted = 0) and the result equals "delete range; insert select".
 //
+// Orders (docs/architecture.md 2.6): orders_sum and drr are at «предельная цена» – the seller's
+// price before SPP and marketplace discounts (ORDER_SUMS), the only base of orders.
+// orders_sum_buyer and drr_buyer (columns of 0022) are still written – null unless every order
+// line of the group has the buyer price – but REST, MCP and the cabinet do not read them: the
+// buyer price belongs to buyouts. orders_unpriced_qty counts
+// the ordered units without any seller price (a WB feed order without sellerPrice and not yet in
+// statistics, history before 0022): orders_sum is then the known part only and drr is null
+// – no ДРР on a partial base.
+//
+// Buyouts and returns are at the buyer price. A unit without it (NO_BUYER_PRICE: WB answers
+// finishedPrice 0 for a while) is counted in buyouts_unpriced_qty / returns_unpriced_qty (0024):
+// the sum is then the known part, and drr_buyouts and margin_pct are null on unpriced buyouts.
+//
 // Signs: fee columns (commission, logistics, storage, penalties, acquiring, other_fees) are
 // costs as positive numbers; payout is the signed sum of the ledger without 'advertising'.
+//
+// Finance coverage (0026, 0028): a cabinet day whose financial report is not loaded (no
+// core.finance_day row, written by wb.finance and ozon.finance only once the whole walk ended;
+// a ledger line or a non-null mart value proves nothing) has null fee columns, payout and so
+// margin, not 0 («к перечислению 0 ₽» for a month WB has not reported). On a loaded day a
+// product without lines of its own has 0 fees. total_day is null while any cabinet's day is.
 import type { Db } from '../db/index.ts';
 import type { JobContext, JobDef } from './types.ts';
 
 const METRICS = [
-  'orders_qty', 'orders_sum', 'cancels_qty', 'buyouts_qty', 'buyouts_sum', 'returns_qty', 'returns_sum',
-  'views', 'add_to_cart', 'ad_spend', 'ad_orders', 'ad_orders_sum', 'drr', 'drr_buyouts',
+  'orders_qty', 'orders_sum', 'orders_sum_buyer', 'orders_unpriced_qty', 'cancels_qty', 'buyouts_qty', 'buyouts_sum', 'buyouts_unpriced_qty',
+  'returns_qty', 'returns_sum', 'returns_unpriced_qty',
+  'views', 'add_to_cart', 'ad_spend', 'ad_orders', 'ad_orders_sum', 'drr', 'drr_buyer', 'drr_buyouts',
   'commission', 'logistics', 'storage', 'penalties', 'acquiring', 'other_fees', 'payout', 'cogs', 'margin', 'margin_pct',
 ] as const;
 
@@ -21,10 +41,31 @@ function ratio(a: string, b: string): string {
 }
 
 const RATIOS = `
-       ${ratio('ad_spend', 'orders_sum')} as drr,
-       ${ratio('ad_spend', 'buyouts_sum')} as drr_buyouts,
+       case when orders_unpriced_qty = 0 then ${ratio('ad_spend', 'orders_sum')} end as drr,
+       ${ratio('ad_spend', 'orders_sum_buyer')} as drr_buyer,
+       case when buyouts_unpriced_qty = 0 then ${ratio('ad_spend', 'buyouts_sum')} end as drr_buyouts,
        (payout - ad_spend - cogs)::numeric(14,2) as margin,
-       ${ratio('payout - ad_spend - cogs', 'buyouts_sum')} as margin_pct`;
+       case when buyouts_unpriced_qty = 0 then ${ratio('payout - ad_spend - cogs', 'buyouts_sum')} end as margin_pct`;
+
+// A row without a buyer price; a stored WB 0 (written before the fix) is one too.
+const NO_PRICE = (col: 'price_buyer' | 'amount_buyer'): string => `(${col} is null or (marketplace = 'wb' and ${col} = 0))`;
+const NO_BUYER_PRICE = NO_PRICE('amount_buyer');
+
+// Seller price of an order line: WB sellerPrice of the order feed, else priceWithDisc of
+// statistics; Ozon financial_data price x quantity. Never finishedPrice or totalPrice.
+const ORDER_SUMS = `
+         coalesce(sum(coalesce(price_seller, price_with_disc)), 0) as orders_sum,
+         coalesce(sum(quantity) filter (where price_seller is null and price_with_disc is null), 0) as orders_unpriced_qty,
+         case when count(*) = count(*) filter (where not ${NO_PRICE('price_buyer')}) then coalesce(sum(price_buyer), 0) end as orders_sum_buyer`;
+
+
+const SALE_SUMS = `
+         coalesce(sum(quantity) filter (where event_type = 'sale'), 0) as buyouts_qty,
+         coalesce(sum(amount_buyer) filter (where event_type = 'sale'), 0) as buyouts_sum,
+         coalesce(sum(quantity) filter (where event_type = 'sale' and ${NO_BUYER_PRICE}), 0) as buyouts_unpriced_qty,
+         coalesce(sum(quantity) filter (where event_type = 'return'), 0) as returns_qty,
+         coalesce(-sum(amount_buyer) filter (where event_type = 'return'), 0) as returns_sum,
+         coalesce(sum(quantity) filter (where event_type = 'return' and ${NO_BUYER_PRICE}), 0) as returns_unpriced_qty`;
 
 const MSK_FROM = `(($1::date)::timestamp at time zone 'Europe/Moscow')`;
 const MSK_TO = `((($2::date) + 1)::timestamp at time zone 'Europe/Moscow')`;
@@ -54,6 +95,24 @@ cpo as (
   join core.ad_campaign c on c.account_id = s.account_id and c.campaign_id = s.campaign_id
   where c.payment_model = 'cpo' and s.spend <> 0 and s.stat_date between $1::date and $2::date)`;
 
+/**
+ * Cabinet days whose financial report is loaded: core.finance_day alone (0026, 0028; a day
+ * stored before them is unknown until it is loaded again). A ledger line proves nothing: the pages
+ * of a walk that failed later are stored one by one.
+ */
+const FIN_DAYS = `
+cov as (
+  select account_id, day from core.finance_day where day between $1::date and $2::date)`;
+
+/** Ledger columns of the marts: null on a cabinet day without a loaded report (FIN_DAYS). */
+const FIN_COLS = ['commission', 'logistics', 'storage', 'penalties', 'acquiring', 'other_fees', 'payout'] as const;
+
+/** A ledger column of a covered day: the parts (aliases) summed, a missing part is 0. */
+function finCol(col: string, parts: readonly string[], as = col): string {
+  const sum = parts.map((p) => `coalesce(${p}.${col}, 0)`).join(' + ');
+  return `(case when cov.day is null then null else ${sum} end)::numeric(14,2) as ${as}`;
+}
+
 // Ledger categories -> mart columns.
 const FEES = `
   -coalesce(sum(amount) filter (where category = 'commission'), 0) as commission,
@@ -67,19 +126,16 @@ const FEES = `
 const PRODUCT_DAY_SELECT = `
 with
 ${CPO_DAYS},
+${FIN_DAYS},
 o as (
   select account_id, product_id, (ordered_at at time zone 'Europe/Moscow')::date as day,
-         sum(quantity) as orders_qty, coalesce(sum(price_buyer), 0) as orders_sum,
+         sum(quantity) as orders_qty, ${ORDER_SUMS},
          coalesce(sum(quantity) filter (where status = 'cancelled'), 0) as cancels_qty
   from core.order_line
   where product_id is not null and ordered_at >= ${MSK_FROM} and ordered_at < ${MSK_TO}
   group by 1, 2, 3),
 s as (
-  select account_id, product_id, (event_at at time zone 'Europe/Moscow')::date as day,
-         coalesce(sum(quantity) filter (where event_type = 'sale'), 0) as buyouts_qty,
-         coalesce(sum(amount_buyer) filter (where event_type = 'sale'), 0) as buyouts_sum,
-         coalesce(sum(quantity) filter (where event_type = 'return'), 0) as returns_qty,
-         coalesce(-sum(amount_buyer) filter (where event_type = 'return'), 0) as returns_sum
+  select account_id, product_id, (event_at at time zone 'Europe/Moscow')::date as day, ${SALE_SUMS}
   from core.sale_event
   where product_id is not null and event_at >= ${MSK_FROM} and event_at < ${MSK_TO}
   group by 1, 2, 3),
@@ -105,17 +161,18 @@ k as (
 x as (
   select k.day, k.account_id, k.product_id, p.marketplace,
          coalesce(o.orders_qty, 0)::int as orders_qty, coalesce(o.orders_sum, 0)::numeric(14,2) as orders_sum,
+         (case when o.day is null then 0 else o.orders_sum_buyer end)::numeric(14,2) as orders_sum_buyer,
+         coalesce(o.orders_unpriced_qty, 0)::int as orders_unpriced_qty,
          coalesce(o.cancels_qty, 0)::int as cancels_qty,
          coalesce(s.buyouts_qty, 0)::int as buyouts_qty, coalesce(s.buyouts_sum, 0)::numeric(14,2) as buyouts_sum,
          coalesce(s.returns_qty, 0)::int as returns_qty, coalesce(s.returns_sum, 0)::numeric(14,2) as returns_sum,
+         coalesce(s.buyouts_unpriced_qty, 0)::int as buyouts_unpriced_qty,
+         coalesce(s.returns_unpriced_qty, 0)::int as returns_unpriced_qty,
          fu.views, fu.add_to_cart,
          (coalesce(a.ad_spend, 0) + coalesce(fl.ad_ledger, 0))::numeric(14,2) as ad_spend,
          coalesce(a.ad_orders, 0)::int as ad_orders,
          coalesce(a.ad_orders_sum, 0)::numeric(14,2) as ad_orders_sum,
-         coalesce(fl.commission, 0)::numeric(14,2) as commission, coalesce(fl.logistics, 0)::numeric(14,2) as logistics,
-         coalesce(fl.storage, 0)::numeric(14,2) as storage, coalesce(fl.penalties, 0)::numeric(14,2) as penalties,
-         coalesce(fl.acquiring, 0)::numeric(14,2) as acquiring, coalesce(fl.other_fees, 0)::numeric(14,2) as other_fees,
-         coalesce(fl.payout, 0)::numeric(14,2) as payout,
+         ${FIN_COLS.map((c) => finCol(c, ['fl'])).join(',\n         ')},
          -- No units sold net: no cost of goods, even without a cost price.
          case when coalesce(s.buyouts_qty, 0) - coalesce(s.returns_qty, 0) = 0 then 0::numeric(14,2)
               else ((coalesce(s.buyouts_qty, 0) - coalesce(s.returns_qty, 0)) * uc.unit_cost)::numeric(14,2) end as cogs
@@ -126,6 +183,7 @@ x as (
   left join fu on fu.account_id = k.account_id and fu.product_id = k.product_id and fu.day = k.day
   left join a  on a.account_id = k.account_id and a.product_id = k.product_id and a.day = k.day
   left join fl on fl.account_id = k.account_id and fl.product_id = k.product_id and fl.day = k.day
+  left join cov on cov.account_id = k.account_id and cov.day = k.day
   left join lateral (
     select c.unit_cost from app.item_cost c
     where c.item_id = p.item_id and c.valid_from <= k.day order by c.valid_from desc limit 1) uc on true)
@@ -135,12 +193,16 @@ from x`;
 const ACCOUNT_DAY_SELECT = `
 with
 ${CPO_DAYS},
+${FIN_DAYS},
 d as (select g::date as day from generate_series($1::date, $2::date, interval '1 day') g),
 pd as (
   select day, account_id,
          sum(orders_qty) as orders_qty, sum(orders_sum) as orders_sum, sum(cancels_qty) as cancels_qty,
+         bool_or(orders_sum_buyer is null) as buyer_missing, sum(orders_sum_buyer) as orders_sum_buyer,
+         sum(orders_unpriced_qty) as orders_unpriced_qty,
          sum(buyouts_qty) as buyouts_qty, sum(buyouts_sum) as buyouts_sum, sum(returns_qty) as returns_qty,
-         sum(returns_sum) as returns_sum, sum(views) as views, sum(add_to_cart) as add_to_cart,
+         sum(returns_sum) as returns_sum, sum(buyouts_unpriced_qty) as buyouts_unpriced_qty,
+         sum(returns_unpriced_qty) as returns_unpriced_qty, sum(views) as views, sum(add_to_cart) as add_to_cart,
          sum(ad_spend) as ad_spend, sum(ad_orders) as ad_orders, sum(ad_orders_sum) as ad_orders_sum,
          sum(commission) as commission, sum(logistics) as logistics, sum(storage) as storage,
          sum(penalties) as penalties, sum(acquiring) as acquiring, sum(other_fees) as other_fees,
@@ -163,17 +225,13 @@ ua as (
 -- numbers too; they stay out of product_day but not out of account_day and total_day.
 uo as (
   select account_id, (ordered_at at time zone 'Europe/Moscow')::date as day,
-         sum(quantity) as orders_qty, coalesce(sum(price_buyer), 0) as orders_sum,
+         sum(quantity) as orders_qty, ${ORDER_SUMS},
          coalesce(sum(quantity) filter (where status = 'cancelled'), 0) as cancels_qty
   from core.order_line
   where product_id is null and ordered_at >= ${MSK_FROM} and ordered_at < ${MSK_TO}
   group by 1, 2),
 us as (
-  select account_id, (event_at at time zone 'Europe/Moscow')::date as day,
-         coalesce(sum(quantity) filter (where event_type = 'sale'), 0) as buyouts_qty,
-         coalesce(sum(amount_buyer) filter (where event_type = 'sale'), 0) as buyouts_sum,
-         coalesce(sum(quantity) filter (where event_type = 'return'), 0) as returns_qty,
-         coalesce(-sum(amount_buyer) filter (where event_type = 'return'), 0) as returns_sum
+  select account_id, (event_at at time zone 'Europe/Moscow')::date as day, ${SALE_SUMS}
   from core.sale_event
   where product_id is null and event_at >= ${MSK_FROM} and event_at < ${MSK_TO}
   group by 1, 2),
@@ -181,34 +239,34 @@ x as (
   select d.day, ac.id as account_id, ac.marketplace,
          (coalesce(pd.orders_qty, 0) + coalesce(uo.orders_qty, 0))::int as orders_qty,
          (coalesce(pd.orders_sum, 0) + coalesce(uo.orders_sum, 0))::numeric(14,2) as orders_sum,
+         case when coalesce(pd.buyer_missing, false) or (uo.day is not null and uo.orders_sum_buyer is null) then null
+              else coalesce(pd.orders_sum_buyer, 0) + coalesce(uo.orders_sum_buyer, 0) end::numeric(14,2) as orders_sum_buyer,
+         (coalesce(pd.orders_unpriced_qty, 0) + coalesce(uo.orders_unpriced_qty, 0))::int as orders_unpriced_qty,
          (coalesce(pd.cancels_qty, 0) + coalesce(uo.cancels_qty, 0))::int as cancels_qty,
          (coalesce(pd.buyouts_qty, 0) + coalesce(us.buyouts_qty, 0))::int as buyouts_qty,
          (coalesce(pd.buyouts_sum, 0) + coalesce(us.buyouts_sum, 0))::numeric(14,2) as buyouts_sum,
          (coalesce(pd.returns_qty, 0) + coalesce(us.returns_qty, 0))::int as returns_qty,
          (coalesce(pd.returns_sum, 0) + coalesce(us.returns_sum, 0))::numeric(14,2) as returns_sum,
+         (coalesce(pd.buyouts_unpriced_qty, 0) + coalesce(us.buyouts_unpriced_qty, 0))::int as buyouts_unpriced_qty,
+         (coalesce(pd.returns_unpriced_qty, 0) + coalesce(us.returns_unpriced_qty, 0))::int as returns_unpriced_qty,
          pd.views::bigint as views,
          pd.add_to_cart::bigint as add_to_cart,
          (coalesce(pd.ad_spend, 0) + coalesce(ua.spend, 0) + coalesce(un.ad_ledger, 0))::numeric(14,2) as ad_spend,
          (coalesce(pd.ad_orders, 0) + coalesce(ua.orders, 0))::int as ad_orders,
          (coalesce(pd.ad_orders_sum, 0) + coalesce(ua.orders_amount, 0))::numeric(14,2) as ad_orders_sum,
-         (coalesce(pd.commission, 0) + coalesce(un.commission, 0))::numeric(14,2) as commission,
-         (coalesce(pd.logistics, 0) + coalesce(un.logistics, 0))::numeric(14,2) as logistics,
-         (coalesce(pd.storage, 0) + coalesce(un.storage, 0))::numeric(14,2) as storage,
-         (coalesce(pd.penalties, 0) + coalesce(un.penalties, 0))::numeric(14,2) as penalties,
-         (coalesce(pd.acquiring, 0) + coalesce(un.acquiring, 0))::numeric(14,2) as acquiring,
-         (coalesce(pd.other_fees, 0) + coalesce(un.other_fees, 0))::numeric(14,2) as other_fees,
-         (coalesce(pd.payout, 0) + coalesce(un.payout, 0))::numeric(14,2) as payout,
+         ${FIN_COLS.map((c) => finCol(c, ['pd', 'un'])).join(',\n         ')},
          -- Units sold net without a product: their cost is not known (no confirmed split).
          case when coalesce(pd.cogs_missing, false) or coalesce(us.buyouts_qty, 0) - coalesce(us.returns_qty, 0) <> 0 then null
               else coalesce(pd.cogs, 0) end::numeric(14,2) as cogs,
-         coalesce(un.storage, 0)::numeric(14,2) as storage_unallocated,
+         ${finCol('storage', ['un'], 'storage_unallocated')},
          (coalesce(ua.spend, 0) + coalesce(un.ad_ledger, 0))::numeric(14,2) as ad_spend_unallocated
   from d cross join core.account ac
   left join pd on pd.day = d.day and pd.account_id = ac.id
   left join un on un.day = d.day and un.account_id = ac.id
   left join ua on ua.day = d.day and ua.account_id = ac.id
   left join uo on uo.day = d.day and uo.account_id = ac.id
-  left join us on us.day = d.day and us.account_id = ac.id)
+  left join us on us.day = d.day and us.account_id = ac.id
+  left join cov on cov.day = d.day and cov.account_id = ac.id)
 select x.*, ${RATIOS}
 from x`;
 
@@ -218,15 +276,17 @@ d as (select g::date as day from generate_series($1::date, $2::date, interval '1
 x as (
   select d.day,
          coalesce(sum(a.orders_qty), 0)::int as orders_qty, coalesce(sum(a.orders_sum), 0)::numeric(14,2) as orders_sum,
+         case when bool_or(a.day is not null and a.orders_sum_buyer is null) then null
+              else coalesce(sum(a.orders_sum_buyer), 0) end::numeric(14,2) as orders_sum_buyer,
+         coalesce(sum(a.orders_unpriced_qty), 0)::int as orders_unpriced_qty,
          coalesce(sum(a.cancels_qty), 0)::int as cancels_qty, coalesce(sum(a.buyouts_qty), 0)::int as buyouts_qty,
          coalesce(sum(a.buyouts_sum), 0)::numeric(14,2) as buyouts_sum, coalesce(sum(a.returns_qty), 0)::int as returns_qty,
-         coalesce(sum(a.returns_sum), 0)::numeric(14,2) as returns_sum, sum(a.views)::bigint as views,
+         coalesce(sum(a.returns_sum), 0)::numeric(14,2) as returns_sum,
+         coalesce(sum(a.buyouts_unpriced_qty), 0)::int as buyouts_unpriced_qty,
+         coalesce(sum(a.returns_unpriced_qty), 0)::int as returns_unpriced_qty, sum(a.views)::bigint as views,
          sum(a.add_to_cart)::bigint as add_to_cart, coalesce(sum(a.ad_spend), 0)::numeric(14,2) as ad_spend,
          coalesce(sum(a.ad_orders), 0)::int as ad_orders, coalesce(sum(a.ad_orders_sum), 0)::numeric(14,2) as ad_orders_sum,
-         coalesce(sum(a.commission), 0)::numeric(14,2) as commission, coalesce(sum(a.logistics), 0)::numeric(14,2) as logistics,
-         coalesce(sum(a.storage), 0)::numeric(14,2) as storage, coalesce(sum(a.penalties), 0)::numeric(14,2) as penalties,
-         coalesce(sum(a.acquiring), 0)::numeric(14,2) as acquiring, coalesce(sum(a.other_fees), 0)::numeric(14,2) as other_fees,
-         coalesce(sum(a.payout), 0)::numeric(14,2) as payout,
+         ${FIN_COLS.map((c) => `case when bool_or(a.${c} is null) then null else coalesce(sum(a.${c}), 0) end::numeric(14,2) as ${c}`).join(',\n         ')},
          case when bool_or(a.cogs is null) then null else coalesce(sum(a.cogs), 0) end::numeric(14,2) as cogs
   from d left join mart.account_day a on a.day = d.day
   group by d.day)
