@@ -1,0 +1,15 @@
+{
+ "resource": "https://mpdash-mcp.example.com/mcp",
+ "authorization_servers": [
+  "https://mpdash.example.com/auth/v1"
+ ],
+ "scopes_supported": [
+  "openid",
+  "email"
+ ],
+ "bearer_methods_supported": [
+  "header"
+ ],
+ "resource_name": "Marketplace analytics (WB + Ozon), read-only",
+ "resource_documentation": "https://mpdash.example.com/api/docs"
+}

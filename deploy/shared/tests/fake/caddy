@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Stand-in for the caddy binary (validate, adapt) and for `systemctl reload caddy` (reload).
+Resolves top-level imports like Caddy 2.6.2 and refuses what it refuses: a snippet or a site
+defined twice, an unknown snippet, a missing imported file. $FX/live.json = the running config."""
+import glob
+import json
+import os
+import re
+import sys
+
+FX = os.environ["FX"]
+
+
+def adapt(path: str) -> dict:
+    """{"sites": {host or (snippet): text}} of the Caddyfile; ValueError / OSError if invalid."""
+    sites: dict = {}
+
+    def add(name: str, text: str) -> None:
+        for key in [name] if name.startswith("(") else re.split(r",\s*", name):
+            if key in sites:
+                raise ValueError(f"ambiguous site definition or redeclared snippet: {key}")
+            sites[key] = text
+
+    def load(file: str) -> None:
+        depth, name, body = 0, "", []
+        with open(file, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        for line in lines:
+            code = re.sub(r"(^|\s)#.*", "", line)
+            m = re.match(r"\s*import (\S+)$", code)
+            target = os.path.join(os.path.dirname(file), m.group(1)) if m else ""
+            if m and depth == 0:
+                for f in sorted(glob.glob(target)):
+                    load(f)
+                continue
+            if m and m.group(1).endswith(".secret"):
+                with open(target, encoding="utf-8") as fh:
+                    code = "\t" + fh.read().strip()
+            elif m and f"({m.group(1)})" not in sites:
+                raise ValueError(f"unknown snippet {m.group(1)}")
+            if depth == 0 and code.endswith("{"):
+                name, body = code[:-1].strip(), []
+            depth += code.count("{") - code.count("}")
+            body.append(code)
+            if depth == 0 and name:
+                add(name, "\n".join(body))
+                name = ""
+
+    load(path)
+    if os.path.exists(f"{FX}/caddy-refuse") and any("X-Mpdash-Edge" in t for t in sites.values()):
+        with open(f"{FX}/caddy-refuse") as fh:
+            bad = fh.read().strip()
+        if bad in sites:
+            raise ValueError(f"refused: {bad}")
+    return {"sites": sites}
+
+
+cmd = sys.argv[1]
+with open(f"{FX}/calls", "a") as log:
+    log.write(f"caddy {cmd}\n")
+try:
+    cfg = adapt(sys.argv[sys.argv.index("--config") + 1] if "--config" in sys.argv else os.environ["MPDASH_CADDYFILE"])
+except (ValueError, OSError) as err:
+    sys.stderr.write(f"Error: {err}\n")
+    sys.exit(1)
+if cmd == "adapt":
+    print(json.dumps(cfg))
+elif cmd == "reload":
+    with open(f"{FX}/live.json", "w") as out:
+        json.dump(cfg, out, indent=1)
+elif cmd != "validate":
+    sys.exit(2)

@@ -1,0 +1,15 @@
+{
+  "name": "@mpdash/cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "mpdash – login of a computer or an AI agent to the cabinet by a link and a code (RFC 8628)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node build.ts",
+    "check": "node build.ts --check",
+    "test": "vitest run"
+  }
+}

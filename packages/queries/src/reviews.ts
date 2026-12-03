@@ -2,7 +2,7 @@
 // marked untrusted so an agent treats them as data, never as instructions.
 import { z } from 'zod';
 
-import { type Ctx, type Envelope, envelope, Page, wrap } from './common.ts';
+import { type Ctx, type Envelope, envelope, Page, scopeOf, wrap } from './common.ts';
 import type { Db } from './db.ts';
 import { ProductId } from './daily.ts';
 import { pageFields, periodFields, periodRefine, resolvePeriod } from './period.ts';
@@ -46,7 +46,7 @@ export async function getReviews(db: Db, input: ReviewsInput, ctx: Ctx): Promise
       and ($3 = 'all' or a.marketplace::text = $3)
       and ($4::bigint is null or r.product_id = $4)
       and ($5::int is null or r.rating <= $5)`;
-  const params = [p.from, p.to, input.marketplace, pid, rmax];
+  const params = [p.from, p.to, scopeOf(input.marketplace), pid, rmax];
   const rows = await db.unsafe<(ReviewDbRow & { total_rows: string })[]>(
     `select r.review_id, a.marketplace::text as marketplace, r.product_id, p.title as product_title,
             r.created_at, r.rating, r.is_answered, r.text, count(*) over () as total_rows

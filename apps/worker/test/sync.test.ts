@@ -63,7 +63,7 @@ async function seedDailyOrders(h: Harness, from: string, to: string): Promise<vo
   const p = await db.admin<{ id: string }[]>`
     insert into core.product (account_id, marketplace, external_id) values (${h.deps.accountId}, 'wb', '1') returning id`;
   await db.admin`
-    insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_buyer, status)
+    insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_with_disc, status)
     select ${h.deps.accountId}, 'wb', 'd' || g::date, ${p[0]?.id ?? '0'},
            (g::date + time '12:00') at time zone 'Europe/Moscow', 1, 100, 'ordered'
     from generate_series(${from}::date, ${to}::date, interval '1 day') g`;
@@ -164,6 +164,26 @@ describe('all WB jobs on recorded responses', () => {
     expect(r.rowsUpserted).toBe(1);
     const o1 = await db.admin<{ price_buyer: string }[]>`select price_buyer from core.order_line where order_key = 'o1'`;
     expect(o1[0]?.price_buyer).toBe('990.00');
+  });
+
+  it('buyouts and returns of WB at the buyer price finishedPrice, not priceWithDisc', async () => {
+    const wb = wbOnFixtures();
+    const h = await harness(db, wb);
+    wb.on('GET', `${STAT}/api/v1/supplier/sales`, (c) => {
+      if ((c.query.dateFrom ?? '') >= '2026-11-17T15:00:00') return { json: [] };
+      const rows = fixtureCopy('sales-page1') as Record<string, unknown>[];
+      // SPP: the buyer paid less than the seller price.
+      for (const r of rows) r.finishedPrice = Number(r.priceWithDisc) * 0.8;
+      return { json: rows };
+    });
+    await runJob(h.deps, 'wb.sales', 'hourly');
+    const ev = await db.admin<{ event_key: string; amount_buyer: string }[]>`
+      select event_key, amount_buyer from core.sale_event where marketplace = 'wb' order by event_key`;
+    expect(ev).toEqual([
+      { event_key: 'R0000000003', amount_buyer: '-800.00' },
+      { event_key: 'S0000000001', amount_buyer: '800.00' },
+      { event_key: 'S0000000002', amount_buyer: '400.00' },
+    ]);
   });
 
   it('cards: cursor updatedAt + nmID, next run sends it; product linked to the item by article', async () => {
@@ -289,10 +309,13 @@ describe('finance and marts', () => {
 
     const again = await runJob(h.deps, 'mart.recompute', 'manual', { from: '2026-11-14', to: '2026-11-27' });
     expect(again.rowsUpserted).toBe(0);
-    // Period compare of 0013 works on top of the marts.
-    const pc = await db.admin<{ period: string; payout: string }[]>`select period, payout from mart.period_compare('2026-11-16', '2026-11-22', 'all')`;
+    // Period compare of 0013 works on top of the marts: the days of the daily reports 501, 502.
+    const pc = await db.admin<{ period: string; payout: string | null }[]>`select period, payout from mart.period_compare('2026-11-16', '2026-11-17', 'all')`;
     // payout = forPay 2120.35 - logistics 145 - storage 123.45 - penalty 100.
     expect(pc.find((r) => r.period === 'current')?.payout).toBe('1751.90');
+    // 0026: 18–22.11 have no daily report – the week's payout is unknown, not the two days' sum.
+    const week = await db.admin<{ period: string; payout: string | null }[]>`select period, payout from mart.period_compare('2026-11-16', '2026-11-22', 'all')`;
+    expect(week.find((r) => r.period === 'current')?.payout).toBeNull();
   });
 });
 
@@ -493,7 +516,7 @@ describe('mart edge cases', () => {
     const p = await db.admin<{ id: string }[]>`
       insert into core.product (account_id, marketplace, external_id) values (${h.deps.accountId}, 'wb', '1') returning id`;
     const pid = p[0]?.id ?? '0';
-    await db.admin`insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_buyer, status)
+    await db.admin`insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_with_disc, status)
                    values (${h.deps.accountId}, 'wb', 'x1', ${pid}, '2026-11-20T10:00:00+03', 1, 0.01, 'ordered')`;
     await db.admin`insert into core.ad_stat_daily (account_id, campaign_id, stat_date, product_key, product_id, spend)
                    values (${h.deps.accountId}, '1', '2026-11-20', '1', ${pid}, 9999999)`;
@@ -641,13 +664,14 @@ describe('backfill, keys, migrate', () => {
     const t = await db.admin<{ job: string; window_from: string; window_to: string }[]>`
       select job, window_from::text, window_to::text from ops.backfill_task order by id`;
     expect(t).toEqual([
-      { job: 'wb.finance', window_from: '2024-01-29', window_to: '2024-01-31' },
-      { job: 'wb.finance', window_from: '2024-02-01', window_to: '2024-02-29' },
-      { job: 'wb.finance', window_from: '2024-03-01', window_to: '2024-03-31' },
+      // Finance newest month first.
       { job: 'wb.finance', window_from: '2024-04-01', window_to: '2024-04-10' },
-      { job: 'mart.recompute', window_from: '2024-01-29', window_to: '2024-02-28' },
-      { job: 'mart.recompute', window_from: '2024-02-29', window_to: '2024-03-30' },
+      { job: 'wb.finance', window_from: '2024-03-01', window_to: '2024-03-31' },
+      { job: 'wb.finance', window_from: '2024-02-01', window_to: '2024-02-29' },
+      { job: 'wb.finance', window_from: '2024-01-29', window_to: '2024-01-31' },
       { job: 'mart.recompute', window_from: '2024-03-31', window_to: '2024-04-10' },
+      { job: 'mart.recompute', window_from: '2024-02-29', window_to: '2024-03-30' },
+      { job: 'mart.recompute', window_from: '2024-01-29', window_to: '2024-02-28' },
       { job: 'wb.orders', window_from: '2026-08-30', window_to: '2026-11-27' },
       { job: 'mart.recompute', window_from: '2026-08-30', window_to: '2026-09-29' },
       { job: 'mart.recompute', window_from: '2026-09-30', window_to: '2026-10-30' },
@@ -662,11 +686,48 @@ describe('backfill, keys, migrate', () => {
     const st = await db.admin<{ status: string; n: number }[]>`select status, count(*)::int as n from ops.backfill_task group by 1`;
     expect(st).toEqual([{ status: 'done', n: 11 }]);
     const detail = h.wb.calls.filter((c) => c.path === '/api/finance/v1/sales-reports/detailed' && (c.body as { rrdId: number }).rrdId === 0);
-    expect(detail.map((c) => (c.body as { dateFrom: string }).dateFrom)).toEqual(['2024-01-29', '2024-02-01', '2024-03-01', '2024-04-01']);
+    expect(detail.map((c) => (c.body as { dateFrom: string }).dateFrom)).toEqual(['2024-04-01', '2024-03-01', '2024-02-01', '2024-01-29']);
     const modes = await db.admin<{ mode: string }[]>`select distinct mode from ops.sync_run`;
     expect(modes).toEqual([{ mode: 'backfill' }]);
     // Asking for the same windows again re-queues them.
     expect(await enqueueBackfill(db.sql, 'wb', 'wb.finance', '2024-01-01', '2024-04-10', h.deps.now())).toBe(7);
+  });
+
+  it('wb.finance runs newest month first, also a queue enqueued oldest first; a mart over loaded months does not wait for the rest', async () => {
+    const h = await harness(db);
+    // As the queue was written before this rule: oldest window first by id.
+    await db.admin`
+      insert into ops.backfill_task (source, job, window_from, window_to)
+      values ('wb', 'wb.finance', '2024-01-29', '2024-01-31'), ('wb', 'wb.finance', '2024-02-01', '2024-02-29'),
+             ('wb', 'wb.finance', '2024-03-01', '2024-03-31'), ('mart', 'mart.recompute', '2024-03-01', '2024-03-31'),
+             ('mart', 'mart.recompute', '2024-01-29', '2024-02-28')`;
+    const order: string[] = [];
+    for (;;) {
+      const next = await db.admin<{ job: string; window_from: string }[]>`
+        select job, window_from::text from ops.backfill_task where status = 'pending' order by id`;
+      if (next.length === 0) break;
+      const before = new Set(next.map((t) => `${t.job} ${t.window_from}`));
+      expect(await runNextBackfill(h.deps)).not.toBeNull();
+      const after = await db.admin<{ job: string; window_from: string }[]>`
+        select job, window_from::text from ops.backfill_task where status = 'pending'`;
+      const left = new Set(after.map((t) => `${t.job} ${t.window_from}`));
+      order.push(...[...before].filter((k) => !left.has(k)));
+    }
+    expect(order).toEqual([
+      'wb.finance 2024-03-01',
+      'mart.recompute 2024-03-01',
+      'wb.finance 2024-02-01',
+      'wb.finance 2024-01-29',
+      'mart.recompute 2024-01-29',
+    ]);
+    const st = await db.admin<{ status: string; n: number }[]>`select status, count(*)::int as n from ops.backfill_task group by 1`;
+    expect(st).toEqual([{ status: 'done', n: 5 }]);
+    // A new request is queued newest first as well.
+    await db.admin`truncate ops.backfill_task`;
+    await enqueueBackfill(db.sql, 'wb', 'wb.finance', '2024-01-01', '2024-04-10', h.deps.now());
+    const t = await db.admin<{ job: string; window_from: string }[]>`select job, window_from::text from ops.backfill_task order by id`;
+    expect(t.filter((x) => x.job === 'wb.finance').map((x) => x.window_from)).toEqual(['2024-04-01', '2024-03-01', '2024-02-01', '2024-01-29']);
+    expect(t.filter((x) => x.job === 'mart.recompute').map((x) => x.window_from)).toEqual(['2024-03-31', '2024-02-29', '2024-01-29']);
   });
 
   it('check-keys: expiry and read-only bit from the JWT payload, nothing of the key stored or logged', async () => {

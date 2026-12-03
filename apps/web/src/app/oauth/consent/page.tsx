@@ -2,8 +2,10 @@ import type { Metadata } from 'next';
 import { redirect } from 'next/navigation';
 
 import { brand } from '@mpdash/queries/brand';
+import { marketplaceShortNames } from '@mpdash/queries/marketplaces';
 
 import { ResultHaptic } from '@/components/haptics.tsx';
+import { LogoMark } from '@/components/logo.tsx';
 import { describeScopes, loadConsent } from '@/lib/consent.ts';
 import { getViewer, supabaseForRequest } from '@/lib/session.ts';
 
@@ -18,7 +20,7 @@ function Frame({ children }: { children: React.ReactNode }) {
     <main className="auth-wrap">
       <div className="auth-card wide">
         <div className="auth-logo">
-          <img src="/brand/icon-112.png" width={56} height={56} alt="" />
+          <LogoMark size={56} />
           <div>
             <b>{brand.name}</b>
             <span className="muted small">Доступ к данным через MCP</span>
@@ -100,7 +102,7 @@ export default async function ConsentPage({ searchParams }: { searchParams: Prom
           <div>
             <p className="small muted">Приложение получит право:</p>
             <ul className="scopes">
-              <li>читать аналитику продаж WB и Ozon через MCP (только чтение)</li>
+              <li>{`читать аналитику продаж ${marketplaceShortNames(' и ')} через MCP (только чтение)`}</li>
               {describeScopes(d.scope).map((s) => (
                 <li key={s.scope}>
                   {s.text} <span className="muted small">({s.scope})</span>

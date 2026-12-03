@@ -7,12 +7,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { allowedUserByEmail, resolveViewer, type Viewer } from '../src/lib/auth.ts';
 import { loadConsent, parseDetails, safeClientRedirect, submitConsent } from '../src/lib/consent.ts';
 import type { AuthConfig } from '../src/lib/env.ts';
-import { supabaseServer, verifiedClaims } from '../src/lib/supabase.ts';
+import { currentAccount, supabaseServer, verifiedClaims } from '../src/lib/supabase.ts';
 import { gotrueConsentApi } from '../src/app/oauth/consent/api.ts';
 import { demoAuthorization, type FakeGoTrue, type FakeUser, startFakeGoTrue } from './fake-gotrue.ts';
-import { closeDb, Jar, OWNER, seed, STRANGER, type TestDb, testDb } from './helpers.ts';
+import { closeDb, Jar, OWNER, OWNER_ID, seed, STRANGER, type TestDb, testDb } from './helpers.ts';
 
-const owner: FakeUser = { id: '00000000-0000-4000-8000-0000000000a1', email: OWNER, password: 'owner-pass-1' };
+const owner: FakeUser = { id: OWNER_ID, email: OWNER, password: 'owner-pass-1' };
 const stranger: FakeUser = { id: '00000000-0000-4000-8000-0000000000a3', email: STRANGER, password: 'stranger-pass-1' };
 
 let db: TestDb;
@@ -45,6 +45,7 @@ async function as(u: FakeUser | null) {
   const viewer: Viewer = await resolveViewer({
     getClaims: () => verifiedClaims(client),
     lookup: (email) => allowedUserByEmail(db.app, email),
+    currentAccount: () => currentAccount(client),
     issuer: cfg.issuer,
     now: () => new Date(),
   });

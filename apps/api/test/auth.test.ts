@@ -1,5 +1,7 @@
 // Keys, limits, docs access and error hygiene (docs/architecture.md 5.1, 5.2).
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 
 import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet } from 'jose';
@@ -10,7 +12,7 @@ import YAML from 'yaml';
 import { generateApiKey, hashApiKey, issueApiKey, KEY_FORMAT, listApiKeys, revokeApiKey } from '@mpdash/queries';
 
 import { ROUTES } from '../src/app.ts';
-import { createSessionVerifier } from '../src/session.ts';
+import { createSessionVerifier, remoteAccount } from '../src/session.ts';
 import { closeDb, get, type Keys, NOW, OWNER, seed, seedKeys, type TestDb, testApi, testDb } from './helpers.ts';
 
 let db: TestDb;
@@ -18,6 +20,7 @@ let keys: Keys & { validId: string };
 let api: ReturnType<typeof testApi>;
 const ISSUER = 'https://mpdash.example.com/auth/v1';
 const COOKIE = 'sb-mpdash-auth-token';
+const SUBJECT = '00000000-0000-0000-0000-000000000001';
 
 beforeAll(async () => {
   db = testDb();
@@ -310,14 +313,14 @@ describe.skipIf(inject('pg').skip)('/api/docs and openapi.json only after login 
     const { publicKey, privateKey } = await generateKeyPair('ES256');
     const jwk = { ...(await exportJWK(publicKey)), kid: 'k1', alg: 'ES256' };
     const other = await generateKeyPair('ES256');
-    const session = createSessionVerifier({ jwks: createLocalJWKSet({ keys: [jwk] }), issuer: ISSUER, cookieName: COOKIE, db: db.read });
+    const session = createSessionVerifier({ jwks: createLocalJWKSet({ keys: [jwk] }), issuer: ISSUER, cookieName: COOKIE, db: db.read, account: async () => ({ id: SUBJECT, email: OWNER }) });
     const a = testApi(db, { session });
     const token = (email: string, o: { aud?: string; exp?: number; key?: CryptoKey } = {}) =>
       new SignJWT({ email, role: 'authenticated' })
         .setProtectedHeader({ alg: 'ES256', kid: 'k1' })
         .setIssuer(ISSUER)
         .setAudience(o.aud ?? 'authenticated')
-        .setSubject('00000000-0000-0000-0000-000000000001')
+        .setSubject(SUBJECT)
         .setExpirationTime(o.exp ?? Math.floor(Date.now() / 1000) + 600)
         .sign(o.key ?? privateKey);
     const cookie = (t: string) => `${COOKIE}=base64-${Buffer.from(JSON.stringify({ access_token: t, refresh_token: 'r' })).toString('base64url')}`;
@@ -348,14 +351,14 @@ describe.skipIf(inject('pg').skip)('/api/docs and openapi.json only after login 
   it('web session: a token without exp or sub, or of an anonymous user, is refused', async () => {
     const { publicKey, privateKey } = await generateKeyPair('ES256');
     const jwk = { ...(await exportJWK(publicKey)), kid: 'k2', alg: 'ES256' };
-    const session = createSessionVerifier({ jwks: createLocalJWKSet({ keys: [jwk] }), issuer: ISSUER, cookieName: COOKIE, db: db.read });
+    const session = createSessionVerifier({ jwks: createLocalJWKSet({ keys: [jwk] }), issuer: ISSUER, cookieName: COOKIE, db: db.read, account: async () => ({ id: SUBJECT, email: OWNER }) });
     const a = testApi(db, { session });
     const token = (claims: Record<string, unknown>, o: { exp?: boolean; sub?: boolean } = {}) => {
       const t = new SignJWT({ email: OWNER, role: 'authenticated', ...claims })
         .setProtectedHeader({ alg: 'ES256', kid: 'k2' })
         .setIssuer(ISSUER)
         .setAudience('authenticated');
-      if (o.sub !== false) t.setSubject('00000000-0000-0000-0000-000000000001');
+      if (o.sub !== false) t.setSubject(SUBJECT);
       if (o.exp !== false) t.setExpirationTime(Math.floor(Date.now() / 1000) + 600);
       return t.sign(privateKey);
     };
@@ -370,5 +373,40 @@ describe.skipIf(inject('pg').skip)('/api/docs and openapi.json only after login 
     for (const [i, t] of bad.entries()) {
       expect((await get(a, '/api/docs', { headers: { cookie: cookie(t) }, ip: `198.51.100.${121 + i}` })).status, `case ${i}`).toBe(401);
     }
+  });
+
+  it('web session: a rightly signed token of a deleted account, its e-mail now at a new one, is refused', async () => {
+    const { publicKey, privateKey } = await generateKeyPair('ES256');
+    const jwk = { ...(await exportJWK(publicKey)), kid: 'k3', alg: 'ES256' };
+    // GoTrue next to its JWKS: the accounts it has now, by the subject of the bearer.
+    const accounts = new Map([[SUBJECT, 'OWNER@test.invalid'], ['00000000-0000-0000-0000-000000000002', 'moved@test.invalid']]);
+    const gotrue = createServer((req, res) => {
+      const payload = (req.headers.authorization ?? '').split('.')[1] ?? '';
+      const { sub } = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { sub: string };
+      const email = req.url === '/user' ? accounts.get(sub) : undefined;
+      res.writeHead(email ? 200 : 403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(email ? { id: sub, email } : { code: 403, error_code: 'user_not_found' }));
+    });
+    await new Promise<void>((r) => gotrue.listen(0, '127.0.0.1', r));
+    const account = remoteAccount(`http://127.0.0.1:${(gotrue.address() as AddressInfo).port}/.well-known/jwks.json`);
+    const session = createSessionVerifier({ jwks: createLocalJWKSet({ keys: [jwk] }), issuer: ISSUER, cookieName: COOKIE, db: db.read, account });
+    const a = testApi(db, { session });
+    const status = async (sub: string, ip: string): Promise<number> => {
+      const t = await new SignJWT({ email: OWNER, role: 'authenticated' }).setProtectedHeader({ alg: 'ES256', kid: 'k3' })
+        .setIssuer(ISSUER).setAudience('authenticated').setSubject(sub).setExpirationTime('10m').sign(privateKey);
+      const cookie = `${COOKIE}=base64-${Buffer.from(JSON.stringify({ access_token: t })).toString('base64url')}`;
+      return (await get(a, '/api/docs', { headers: { cookie }, ip })).status;
+    };
+    try {
+      expect(await status(SUBJECT, '198.51.100.130')).toBe(200);
+      expect(await status('00000000-0000-0000-0000-0000000000dd', '198.51.100.131')).toBe(401);
+      // The account is there but has another e-mail now.
+      expect(await status('00000000-0000-0000-0000-000000000002', '198.51.100.132')).toBe(401);
+    } finally {
+      gotrue.closeAllConnections();
+      await new Promise<void>((r) => gotrue.close(() => r()));
+    }
+    // GoTrue does not answer: nobody is let in.
+    expect(await status(SUBJECT, '198.51.100.133')).toBe(401);
   });
 });

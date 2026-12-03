@@ -26,6 +26,7 @@ export const OZON_SELLER_BUCKETS: Record<string, BucketSpec> = {
   'seller.postings_fbo': perSecond,
   'seller.postings_fbs': perSecond,
   'seller.stocks': perSecond,
+  'seller.stocks_fbs': perSecond,
   'seller.analytics': { perPeriod: 1, periodMs: MIN, burst: 1 },
   'seller.accrual_by_day': perSecond,
   'seller.accrual_types': perSecond,
@@ -46,6 +47,7 @@ export const OZON_SELLER_ROUTES: readonly Readonly<Route>[] = frozenRoutes([
   { method: 'POST', host: S, template: '/v4/posting/fbs/list', bucket: 'seller.postings_fbs' }, // 1
   { method: 'POST', host: S, template: '/v1/analytics/data', bucket: 'seller.analytics' }, // 2
   { method: 'POST', host: S, template: '/v1/analytics/stocks', bucket: 'seller.stocks' }, // 3
+  { method: 'POST', host: S, template: '/v2/product/info/stocks-by-warehouse/fbs', bucket: 'seller.stocks_fbs' }, // 3
   { method: 'POST', host: S, template: '/v1/finance/accrual/by-day', bucket: 'seller.accrual_by_day' }, // 4.1
   { method: 'POST', host: S, template: '/v1/finance/accrual/types', bucket: 'seller.accrual_types' }, // 4.1
   { method: 'POST', host: S, template: '/v1/report/finance/realization/list', bucket: 'seller.realization' }, // 4.2

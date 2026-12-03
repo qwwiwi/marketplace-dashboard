@@ -6,6 +6,7 @@
 import { z } from 'zod';
 
 import type { Db } from './db.ts';
+import { MARKETPLACES } from './marketplaces.ts';
 import { IsoDate, Marketplace, num } from './util.ts';
 
 export const ItemId = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -78,7 +79,7 @@ export async function listItems(db: Db): Promise<ItemInfo[]> {
       select item_id, valid_from, unit_cost, note from app.item_cost order by item_id, valid_from desc`,
     db<{ id: string; item_id: string; marketplace: 'wb' | 'ozon'; offer_id: string | null; title: string | null }[]>`
       select id, item_id, marketplace::text as marketplace, offer_id, title
-      from core.product where item_id is not null order by marketplace, id`,
+      from core.product where item_id is not null and marketplace::text = any(${[...MARKETPLACES]}::text[]) order by marketplace, id`,
   ]);
   const costsBy = new Map<string, ItemCost[]>();
   for (const c of costs) {

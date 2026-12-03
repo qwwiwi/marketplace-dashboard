@@ -28,7 +28,7 @@ interface YandexApi {
 | `apps/worker/src/sources/yandex/api.ts` | клиент: ключ читается из файла при первом запросе |
 | `apps/worker/src/jobs/yandex.ts` | задачи и `YANDEX_JOBS` |
 | `apps/worker/test/fixtures/yandex/*.json` | выдуманные ответы API, без данных настоящего продавца |
-| `db/migrations/0022_….sql`, `0023_….sql` | см. ниже |
+| две миграции `db/migrations/00NN_….sql` (следующий номер – в `docs/MIGRATIONS.md`) | см. ниже |
 
 ## Что изменить
 

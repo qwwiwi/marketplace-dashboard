@@ -1,0 +1,46 @@
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+-N MPDASH-FW
+-A INPUT -i br-mpd-egress -j MPDASH-FW
+-A INPUT -i br-mpd-edge -j MPDASH-FW
+-A INPUT -i br-mpd-int -j MPDASH-FW
+-A MPDASH-FW -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A MPDASH-FW -j DROP
+-P PREROUTING ACCEPT
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+-P POSTROUTING ACCEPT
+-N MPDASH-FW
+-A PREROUTING -i br-mpd-egress -m addrtype --dst-type LOCAL -j MPDASH-FW
+-A PREROUTING -i br-mpd-edge -m addrtype --dst-type LOCAL -j MPDASH-FW
+-A PREROUTING -i br-mpd-int -m addrtype --dst-type LOCAL -j MPDASH-FW
+-A FORWARD -i br-mpd-egress -o tailscale0 -j MPDASH-FW
+-A FORWARD -i br-mpd-edge -o tailscale0 -j MPDASH-FW
+-A FORWARD -i br-mpd-int -o tailscale0 -j MPDASH-FW
+-A MPDASH-FW -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A MPDASH-FW -j DROP
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+-N MPDASH-FW
+-A INPUT -i br-mpd-egress -j MPDASH-FW
+-A INPUT -i br-mpd-edge -j MPDASH-FW
+-A INPUT -i br-mpd-int -j MPDASH-FW
+-A MPDASH-FW -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A MPDASH-FW -j DROP
+-P PREROUTING ACCEPT
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+-P POSTROUTING ACCEPT
+-N MPDASH-FW
+-A PREROUTING -i br-mpd-egress -m addrtype --dst-type LOCAL -j MPDASH-FW
+-A PREROUTING -i br-mpd-edge -m addrtype --dst-type LOCAL -j MPDASH-FW
+-A PREROUTING -i br-mpd-int -m addrtype --dst-type LOCAL -j MPDASH-FW
+-A FORWARD -i br-mpd-egress -o tailscale0 -j MPDASH-FW
+-A FORWARD -i br-mpd-edge -o tailscale0 -j MPDASH-FW
+-A FORWARD -i br-mpd-int -o tailscale0 -j MPDASH-FW
+-A MPDASH-FW -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A MPDASH-FW -j DROP

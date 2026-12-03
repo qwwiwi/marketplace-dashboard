@@ -5,6 +5,7 @@ import { z } from 'zod';
 
 import { type Ctx, type Envelope, envelope, wrap } from './common.ts';
 import type { Db } from './db.ts';
+import { jobEnabled, perMarketplace } from './marketplaces.ts';
 import { iso } from './util.ts';
 
 export const SyncStatusInput = z.object({});
@@ -17,7 +18,7 @@ export const SyncStatusData = z
   .object({
     sources: z.array(
       z.object({
-        source: z.string().meta({ description: 'wb, ozon, ozon_perf, mart, qa, ops' }),
+        source: z.string().meta({ description: `${perMarketplace({ wb: 'wb', ozon: 'ozon, ozon_perf' }, ', ')}, mart, qa, ops` }),
         last_success_at: z.string().nullable(),
         stale: z.boolean().meta({ description: `No successful run in ${STALE_AFTER_HOURS} hours` }),
         failing_jobs: z.number().int().meta({ description: 'Jobs whose last run ended with error' }),
@@ -65,13 +66,16 @@ export async function getSyncStatus(db: Db, _input: SyncStatusInput, ctx: Ctx): 
     ok as (
       select source, job, max(finished_at) as last_ok from ops.sync_run where status = 'ok' group by source, job)
     select l.source, l.job, l.status, l.started_at, l.finished_at, ok.last_ok, l.error,
-           ops.sync_error_message(l.error, l.http_status) as message
+           coalesce(ops.ingest_run_message(l.job, l.started_at), ops.sync_error_message(l.error, l.http_status)) as message
     from last l left join ok on ok.source = l.source and ok.job = l.job
     order by l.source, l.job`;
   const keysQuery = db<{ source: string; expires_at: Date | null; checked_at: Date }[]>`
     select source, expires_at, checked_at from ops.key_status order by source`;
   // Independent reads: awaited together.
-  const [jobs, keys] = await Promise.all([jobsQuery, keysQuery]);
+  const [allJobs, allKeys] = await Promise.all([jobsQuery, keysQuery]);
+  // Runs left from a marketplace this installation does not have are not its state.
+  const jobs = allJobs.filter((j) => jobEnabled(j.source, j.job));
+  const keys = allKeys.filter((k) => jobEnabled(k.source));
 
   const now = ctx.now.getTime();
   const bySource = new Map<string, { last: number | null; failing: number }>();

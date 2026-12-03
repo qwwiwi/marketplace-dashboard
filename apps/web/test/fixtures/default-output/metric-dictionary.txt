@@ -1,0 +1,506 @@
+[
+ {
+  "name": "orders_qty",
+  "title": "Заказы, шт",
+  "unit": "pcs",
+  "formula": "Σ quantity of core.order_line by ordered_at (Moscow day), cancelled included",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "orders_sum",
+  "title": "Заказы по предельной цене, ₽",
+  "unit": "RUB",
+  "formula": "Σ of core.order_line by ordered_at (Moscow day), cancelled included, at the seller price (предельная цена: before SPP and marketplace discounts, before commission): WB sellerPrice of the order feed, else priceWithDisc; Ozon financial_data.products[].price × quantity. The only base of orders and of drr: the price the buyer paid belongs to buyouts (buyouts_sum), never to orders; null while every unit has no price (*_unpriced_qty = *_qty): unknown, not 0; 0 without units",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "orders_unpriced_qty",
+  "title": "Заказы без предельной цены, шт",
+  "unit": "pcs",
+  "formula": "Σ quantity of order lines without any seller price (WB order feed without sellerPrice and not yet in statistics; WB orders before migration 0022: those of the last ~89 days get a price from the re-backfill, older ones stay without). Above 0: orders_sum is partial (the known lines only), drr, avg_check and the change of orders_sum are null",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "orders_unpriced_share",
+  "title": "Доля заказов без цены",
+  "unit": "ratio",
+  "formula": "orders_unpriced_qty / orders_qty of the window (0.01 = 1%). Under 0.02: drr, avg_check, shares and changes are computed on the priced orders and returned; from 0.02 they are null («неполные данные»)",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "cancels_qty",
+  "title": "Отмены, шт",
+  "unit": "pcs",
+  "formula": "Σ quantity of order lines with status cancelled",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "buyouts_qty",
+  "title": "Выкупы, шт",
+  "unit": "pcs",
+  "formula": "Σ quantity of core.sale_event sale by event_at; null if a day of the range has no loaded sale accruals of an Ozon cabinet (buyouts_incomplete): unknown, not 0",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "buyouts_sum",
+  "title": "Выкупы, ₽",
+  "unit": "RUB",
+  "formula": "Σ amount_buyer of core.sale_event sale by event_at (Moscow day), at the buyer price where the source has it: WB finishedPrice of the sales report (what the buyer paid, after SPP); Ozon commission.sale_amount of the sale accruals (the accruals carry no customer_price); null while every unit has no price (*_unpriced_qty = *_qty): unknown, not 0; 0 without units; null if a day of the range has no loaded sale accruals of an Ozon cabinet (buyouts_incomplete): unknown, not 0",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "buyouts_unpriced_qty",
+  "title": "Выкупы без цены покупателя, шт",
+  "unit": "pcs",
+  "formula": "Σ quantity of core.sale_event sale without a buyer price (WB answers finishedPrice 0 for a while: unknown, never 0 ₽). Above 0: buyouts_sum is partial (the known units only), drr_buyouts, margin_pct and the change of buyouts_sum are null",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "buyouts_unpriced_share",
+  "title": "Доля выкупов без цены",
+  "unit": "ratio",
+  "formula": "buyouts_unpriced_qty / buyouts_qty of the window. Under 0.02: drr_buyouts, margin_pct and changes are computed on the priced buyouts; from 0.02 they are null",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "returns_qty",
+  "title": "Возвраты, шт",
+  "unit": "pcs",
+  "formula": "Σ quantity of core.sale_event return",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "returns_sum",
+  "title": "Возвраты, ₽",
+  "unit": "RUB",
+  "formula": "−Σ amount_buyer of core.sale_event return (positive); WB finishedPrice as buyouts_sum, Ozon product.price of the returns list × quantity; null while every unit has no price (*_unpriced_qty = *_qty): unknown, not 0; 0 without units",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "returns_unpriced_qty",
+  "title": "Возвраты без цены покупателя, шт",
+  "unit": "pcs",
+  "formula": "Σ quantity of core.sale_event return without a buyer price (WB finishedPrice 0, Ozon return without a price). Above 0: returns_sum is partial, its change is null",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "views",
+  "title": "Просмотры карточки",
+  "unit": "count",
+  "formula": "Σ views of core.funnel_daily; null if the marketplace gave no funnel",
+  "scope": [
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "add_to_cart",
+  "title": "Добавления в корзину",
+  "unit": "count",
+  "formula": "Σ add_to_cart of core.funnel_daily",
+  "scope": [
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "ad_spend",
+  "title": "Расход на рекламу, ₽",
+  "unit": "RUB",
+  "formula": "Σ spend of core.ad_stat_daily, conversion_type direct (source of truth for ads)",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "ad_orders",
+  "title": "Заказы с рекламы, шт",
+  "unit": "pcs",
+  "formula": "Σ orders of core.ad_stat_daily, direct",
+  "scope": [
+   "summary",
+   "daily"
+  ]
+ },
+ {
+  "name": "ad_orders_sum",
+  "title": "Заказы с рекламы, ₽",
+  "unit": "RUB",
+  "formula": "Σ orders_amount of core.ad_stat_daily, direct",
+  "scope": [
+   "daily"
+  ]
+ },
+ {
+  "name": "commission",
+  "title": "Комиссия, ₽",
+  "unit": "RUB",
+  "formula": "−Σ core.finance_line category commission (positive = cost); null if any day/cabinet of the range has no loaded financial report (0026)",
+  "scope": [
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "logistics",
+  "title": "Логистика, ₽",
+  "unit": "RUB",
+  "formula": "−Σ finance_line logistics + reverse_logistics; null if any day/cabinet of the range has no loaded financial report (0026)",
+  "scope": [
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "storage",
+  "title": "Хранение, ₽",
+  "unit": "RUB",
+  "formula": "−Σ finance_line storage; null if any day/cabinet of the range has no loaded financial report (0026)",
+  "scope": [
+   "daily"
+  ]
+ },
+ {
+  "name": "penalties",
+  "title": "Штрафы, ₽",
+  "unit": "RUB",
+  "formula": "−Σ finance_line penalty; null if any day/cabinet of the range has no loaded financial report (0026)",
+  "scope": [
+   "daily"
+  ]
+ },
+ {
+  "name": "acquiring",
+  "title": "Эквайринг, ₽",
+  "unit": "RUB",
+  "formula": "−Σ finance_line acquiring; null if any day/cabinet of the range has no loaded financial report (0026)",
+  "scope": [
+   "daily"
+  ]
+ },
+ {
+  "name": "other_fees",
+  "title": "Прочие удержания, ₽",
+  "unit": "RUB",
+  "formula": "−Σ finance_line acceptance, deduction, compensation, other; null if any day/cabinet of the range has no loaded financial report (0026)",
+  "scope": [
+   "daily"
+  ]
+ },
+ {
+  "name": "payout",
+  "title": "К перечислению, ₽",
+  "unit": "RUB",
+  "formula": "Σ finance_line without category advertising (by financial reports, closes later than sales); null if any day/cabinet of the range has no loaded financial report (0026)",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "cogs",
+  "title": "Себестоимость, ₽",
+  "unit": "RUB",
+  "formula": "(buyouts_qty − returns_qty) × app.item_cost.unit_cost on the day; null if any day/cabinet of the range has no cost price; null if a day of the range has no loaded sale accruals of an Ozon cabinet (buyouts_incomplete): unknown, not 0",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "margin",
+  "title": "Маржа, ₽",
+  "unit": "RUB",
+  "formula": "payout − ad_spend − cogs; null while cogs is null («маржа до себестоимости» = payout − ad_spend)",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "drr",
+  "title": "ДРР от заказов по предельной цене",
+  "unit": "ratio",
+  "formula": "ad_spend / orders_sum of the same days (0.12 = 12%); for a range Σ ad_spend / Σ orders_sum; null from orders_unpriced_share 0.02 (below it computed on the priced orders)",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "drr_buyouts",
+  "title": "ДРР от выкупов",
+  "unit": "ratio",
+  "formula": "ad_spend / buyouts_sum; null from buyouts_unpriced_share 0.02 (below it computed on the priced buyouts); null if a day of the range has no loaded sale accruals of an Ozon cabinet (buyouts_incomplete): unknown, not 0",
+  "scope": [
+   "summary",
+   "daily"
+  ]
+ },
+ {
+  "name": "margin_pct",
+  "title": "Маржа, доля",
+  "unit": "ratio",
+  "formula": "margin / buyouts_sum; null from buyouts_unpriced_share 0.02 (below it computed on the priced buyouts)",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "buyout_rate",
+  "title": "Процент выкупа, доля",
+  "unit": "ratio",
+  "formula": "buyouts_qty / orders_qty over the same period (operational, not cohort); null if a day of the range has no loaded sale accruals of an Ozon cabinet (buyouts_incomplete): unknown, not 0",
+  "scope": [
+   "summary",
+   "daily",
+   "products"
+  ]
+ },
+ {
+  "name": "avg_check",
+  "title": "Средний чек, ₽",
+  "unit": "RUB",
+  "formula": "orders_sum / (orders_qty − orders_unpriced_qty), on the priced orders at the seller price; null from orders_unpriced_share 0.02",
+  "scope": [
+   "summary",
+   "daily"
+  ]
+ },
+ {
+  "name": "ctr",
+  "title": "CTR",
+  "unit": "ratio",
+  "formula": "ctr = clicks / views of a campaign, or of all campaigns in /ads/overview",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "cpc",
+  "title": "Цена клика, ₽",
+  "unit": "RUB",
+  "formula": "spend / clicks",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "campaign_drr",
+  "title": "ДРР кампании",
+  "unit": "ratio",
+  "formula": "spend / orders_sum of a campaign (ad_drr of /ads/overview, its share of unpriced ad orders is ad_orders_unpriced_share); orders_sum = orders of the ad report × the limit price (предельная цена) of one unit of the advertised product, its average over the priced orders of the same day, else of the period (an estimate: the ad report is the only link of an order to a campaign, and its money orders_amount is in another price). null from orders_unpriced_share 0.02 (below it computed on the priced orders)",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_spend",
+  "title": "Расход на рекламу, ₽",
+  "unit": "RUB",
+  "formula": "spend of /ads/overview: mart ad_spend – ad statistics (WB, Ozon Performance) plus Ozon promotion known from accruals only; the same number as ad_spend of /summary and /daily",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_spend_campaigns",
+  "title": "Расход по статистике кампаний, ₽",
+  "unit": "RUB",
+  "formula": "spend_campaigns of /ads/overview, spend of a campaign: Σ spend of core.ad_stat_daily, conversion_type direct (wb.ads, ozon_perf.ads); base of cpc, cpm and the cost per cart and order",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_views",
+  "title": "Показы рекламы",
+  "unit": "count",
+  "formula": "views: Σ views of the ad statistics, conversion_type direct",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_clicks",
+  "title": "Клики по рекламе",
+  "unit": "count",
+  "formula": "clicks: Σ clicks of the ad statistics, conversion_type direct",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_add_to_cart",
+  "title": "Корзины с рекламы",
+  "unit": "count",
+  "formula": "add_to_cart: Σ of the ad statistics, WB only (Ozon Performance reports none); add_to_cart_partial marks a sum that misses rows",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_orders",
+  "title": "Заказы с рекламы, шт.",
+  "unit": "pcs",
+  "formula": "orders: Σ orders of the ad report, conversion_type direct",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_cpm",
+  "title": "CPM – цена 1000 показов, ₽",
+  "unit": "RUB",
+  "formula": "cpm = spend_campaigns / views × 1000",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_cr",
+  "title": "CR – заказы от кликов",
+  "unit": "ratio",
+  "formula": "cr = ad orders / clicks (0.05 = 5%)",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_cart_rate",
+  "title": "CR в корзину",
+  "unit": "ratio",
+  "formula": "cart_rate = add_to_cart / clicks of the rows that report carts (WB)",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_cost_per_cart",
+  "title": "Цена корзины, ₽",
+  "unit": "RUB",
+  "formula": "cost_per_cart = spend of the rows that report carts / add_to_cart (WB)",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_cost_per_order",
+  "title": "Цена заказа с рекламы, ₽",
+  "unit": "RUB",
+  "formula": "cost_per_order = spend_campaigns / ad orders",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_orders_sum",
+  "title": "Заказы с рекламы, ₽",
+  "unit": "RUB",
+  "formula": "ad_orders_sum of /ads/overview (orders_sum of a campaign): orders of the ad report × the limit price of one unit; the known part while ad_orders_unpriced_qty > 0",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_charged",
+  "title": "Списано за рекламу WB, ₽",
+  "unit": "RUB",
+  "formula": "charged: actual charges of the WB cost history (wb.ad_costs, core.finance_line adv.upd); informational, not added to spend; null for Ozon and without charges",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ads_share",
+  "title": "Доля расхода",
+  "unit": "ratio",
+  "formula": "share of a campaign or a product in the rankings of /ads/overview: its spend / the spend of the period",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "ad_spend_unallocated",
+  "title": "Реклама без товара, ₽",
+  "unit": "RUB",
+  "formula": "Σ spend of ad rows without a product (mart.account_day)",
+  "scope": [
+   "ads"
+  ]
+ },
+ {
+  "name": "avg_daily_orders_14d",
+  "title": "Заказы в день за 14 дней",
+  "unit": "pcs",
+  "formula": "Σ orders_qty of the last 14 full days / 14",
+  "scope": [
+   "stocks"
+  ]
+ },
+ {
+  "name": "days_of_stock",
+  "title": "На сколько дней хватит",
+  "unit": "count",
+  "formula": "available / avg_daily_orders_14d; null without demand",
+  "scope": [
+   "stocks"
+  ]
+ }
+]

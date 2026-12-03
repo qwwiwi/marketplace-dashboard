@@ -1,8 +1,6 @@
 // REST API https://<cabinet domain>/api/v1 (docs/architecture.md 5): GET only, read-only,
 // API keys (5.2), per-key and per-IP limits, OpenAPI 3.1 from the Zod schemas of @mpdash/queries,
 // errors as {"error": {"code", "message"}} without stack traces, no CORS.
-import { isIPv6 } from 'node:net';
-
 import { createRoute, OpenAPIHono, type RouteConfig } from '@hono/zod-openapi';
 import type { Context, MiddlewareHandler } from 'hono';
 import { matchedRoutes } from 'hono/route';
@@ -19,6 +17,9 @@ import {
   envelope,
   FinanceInput,
   FinanceResponse,
+  AdsOverviewInput,
+  AdsOverviewResponse,
+  getAdsOverview,
   getCampaign,
   getDaily,
   getFinanceBreakdown,
@@ -48,14 +49,23 @@ import {
   SummaryResponse,
   SyncStatusResponse,
   touchApiKey,
-  verifyApiKey,
+  type AccessToken,
+  addressBucket,
+  hashApiKey,
+  type Journal,
+  KEY_FORMAT,
+  verifyAccessToken,
 } from '@mpdash/queries';
 import { EDGE_HEADER, edgeAllowed } from '@mpdash/queries/edge';
+import { marketplaceNames, ONLY_MARKETPLACE } from '@mpdash/queries/marketplaces';
 
 import { docsPage } from './docs-page.ts';
 import { log } from './log.ts';
 import { SlidingWindow } from './ratelimit.ts';
 import type { SessionVerifier } from './session.ts';
+
+// Re-exported: tests and callers of the API import it from here.
+export { addressBucket };
 
 export const API_VERSION = '1.0.0';
 export const KEY_LIMIT_PER_MIN = 60;
@@ -76,11 +86,13 @@ export interface ApiDeps {
   edgeSecret?: string;
   /** Socket address when not behind a proxy. */
   remoteAddress?: (c: Context) => string | undefined;
+  /** Journal of API events (app.api_event, 0025); null – not written (tests of other parts). */
+  journal?: Journal | null;
 }
 
-type Principal = { kind: 'key'; keyId: string } | { kind: 'session'; email: string };
+type Principal = { kind: 'key'; keyId: string; token: AccessToken } | { kind: 'session'; email: string };
 interface Env {
-  Variables: { principal: Principal; logParams: Record<string, unknown> };
+  Variables: { principal: Principal; logParams: Record<string, unknown>; tokenSeen: AccessToken };
 }
 
 const ERROR_CODES = [
@@ -142,6 +154,22 @@ function route<P extends string, R extends RouteConfig['request'], S extends z.Z
 
 const ProductPath = z.object({ id: ProductId });
 
+export const WhoamiResponse = z
+  .object({
+    data: z.object({
+      auth: z.enum(['key', 'session']),
+      token_id: z.string().nullable().meta({ description: 'Key id (app.api_key); null for a web session' }),
+      name: z.string().nullable().meta({ description: 'Key name: the device name for a CLI or agent login' }),
+      kind: z.enum(['manual', 'device']).nullable().meta({ description: 'manual – «Ключи API» screen, device – login by link and code' }),
+      scope: z.literal('read').meta({ description: 'Only read access exists' }),
+      email: z.string().nullable(),
+      created_at: z.string().nullable(),
+      expires_at: z.string().nullable(),
+    }),
+    generated_at: z.string(),
+  })
+  .meta({ id: 'WhoamiResponse' });
+
 export const ROUTES = {
   summary: route({
     path: '/api/v1/summary',
@@ -185,6 +213,15 @@ export const ROUTES = {
     request: { params: ProductPath, query: ProductDailyInput },
     response: DailyResponse,
     notFound: true,
+  }),
+  adsOverview: route({
+    path: '/api/v1/ads/overview',
+    tag: 'ads',
+    summary: 'Ads dashboard: every metric, by day, rankings',
+    description:
+      'Spend, DRR, views, clicks, CTR, CPC, CPM, orders, carts, CR and costs per marketplace and in total, change against the previous complete period, series by day, top campaigns and products by spend. Missing bases are flagged.',
+    request: { query: AdsOverviewInput },
+    response: AdsOverviewResponse,
   }),
   campaigns: route({
     path: '/api/v1/ads/campaigns',
@@ -235,6 +272,14 @@ export const ROUTES = {
     request: {},
     response: SyncStatusResponse,
   }),
+  whoami: route({
+    path: '/api/v1/whoami',
+    tag: 'system',
+    summary: 'Who is calling',
+    description: 'The key of the request: name (the device for a CLI or agent login), kind manual or device, scope, owner, expiry. Used by `mpdash whoami`.',
+    request: {},
+    response: WhoamiResponse,
+  }),
   metrics: route({
     path: '/api/v1/metrics',
     tag: 'system',
@@ -251,7 +296,8 @@ export const OPENAPI_CONFIG = {
     title: 'Marketplace analytics REST API',
     version: API_VERSION,
     description:
-      'Read-only analytics of the seller\'s Wildberries and Ozon cabinets. Authorization: `Bearer mpd_...` key ' +
+      `Read-only analytics of the seller's ${marketplaceNames(' and ')} cabinet${ONLY_MARKETPLACE ? '' : 's'}. ` +
+      'Authorization: `Bearer mpd_...` key ' +
       '(issued on the «Ключи API» screen, up to 90 days). 60 requests a minute per key. Money in RUB, days by Moscow time. ' +
       'Errors: {"error": {"code", "message"}}. Guide: docs/rest-api/README.md.',
   },
@@ -310,27 +356,10 @@ function logSafeParams(params: Record<string, unknown>): Record<string, unknown>
   return out;
 }
 
-/**
- * Limiter bucket of an address: an IPv4 address as is (IPv4-mapped IPv6 too), an IPv6
- * address by its /64 – one client usually holds a whole /64.
- */
-export function addressBucket(raw: string): string {
-  const ip = raw.trim().split('%')[0] ?? '';
-  if (!isIPv6(ip)) return ip.slice(0, 64);
-  const width = (g: string[]): number => g.reduce((n, x) => n + (x.includes('.') ? 2 : 1), 0);
-  const [head = '', tail] = ip.split('::');
-  const h = head ? head.split(':') : [];
-  const t = tail ? tail.split(':') : [];
-  const groups = tail === undefined ? h : [...h, ...Array<string>(Math.max(0, 8 - width(h) - width(t))).fill('0'), ...t];
-  const hex = groups.map((g) => Number.parseInt(g, 16));
-  // IPv4-mapped (::ffff:a.b.c.d in any spelling) is the IPv4 address itself.
-  if (hex.slice(0, 5).every((n) => n === 0) && hex[5] === 0xffff) {
-    const last = groups[groups.length - 1] ?? '';
-    if (last.includes('.')) return last;
-    const [hi = 0, lo = 0] = hex.slice(6);
-    return [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
-  }
-  return `${hex.slice(0, 4).map((n) => n.toString(16)).join(':')}::/64`;
+/** Client address as the journal shows it (not bucketed). */
+function rawIp(c: Context, deps: ApiDeps): string | null {
+  const last = deps.trustProxy ? c.req.header('x-forwarded-for')?.split(',').pop()?.trim() : undefined;
+  return (last || deps.remoteAddress?.(c) || '').slice(0, 64) || null;
 }
 
 function clientIp(c: Context, deps: ApiDeps): string {
@@ -383,6 +412,21 @@ export function createApi(deps: ApiDeps): Api {
     c.header('Referrer-Policy', 'no-referrer');
     const p = c.get('principal');
     const params = c.get('logParams');
+    // Journal (0025): every request made with a known key, accepted or refused. Unknown strings
+    // are not journaled, so a flood of made-up tokens cannot fill the table.
+    const seen = c.get('tokenSeen');
+    if (deps.journal && seen) {
+      deps.journal.record({
+        kind: 'request',
+        surface: 'rest',
+        keyId: seen.keyId,
+        clientName: seen.name,
+        endpoint: routeTemplate(c),
+        status: c.res.status,
+        latencyMs: performance.now() - t0,
+        ip: rawIp(c, deps),
+      });
+    }
     log('http', {
       method: c.req.method,
       route: routeTemplate(c),
@@ -414,14 +458,20 @@ export function createApi(deps: ApiDeps): Api {
     return c.json(err('unauthorized', 'valid API key required: Authorization: Bearer mpd_...'), 401);
   };
 
+  /** The Bearer value of the request (the auth scheme is case-insensitive, RFC 9110 11.1). */
+  const bearer = (c: Context<Env>): string | undefined => {
+    const header = c.req.header('authorization');
+    return header === undefined ? undefined : /^Bearer +(\S{1,200})$/i.exec(header)?.[1];
+  };
+
   /** Key or web session of the request; null – no valid credentials. */
   const authenticate = async (c: Context<Env>): Promise<Principal | null> => {
     const header = c.req.header('authorization');
     if (header !== undefined) {
-      // The auth scheme is case-insensitive (RFC 9110 11.1).
-      const key = /^Bearer +(\S{1,200})$/i.exec(header)?.[1];
-      const v = key ? await verifyApiKey(deps.read, key) : null;
-      return v ? { kind: 'key', keyId: v.keyId } : null;
+      const key = bearer(c);
+      const v = key ? await verifyAccessToken(deps.read, key) : null;
+      if (v) c.set('tokenSeen', v);
+      return v?.valid ? { kind: 'key', keyId: v.keyId, token: v } : null;
     }
     const docs = c.req.path === '/api/docs' || c.req.path === '/api/v1/openapi.json';
     const cookie = c.req.header('cookie');
@@ -435,17 +485,35 @@ export function createApi(deps: ApiDeps): Api {
   const auth: MiddlewareHandler<Env> = async (c, next) => {
     const now = deps.now().getTime();
     const ip = clientIp(c, deps);
+    // The per-key quota comes first and is keyed by the key's sha256: a request
+    // over its key's quota costs no database lookup and no journal row (tokenSeen stays unset).
+    // The slot is taken before the first await, so parallel requests cannot overrun it; a key
+    // that turns out unknown gives it back (made-up strings never fill the window table).
+    const key = bearer(c);
+    const quotaId = key !== undefined && KEY_FORMAT.test(key) ? `key:${hashApiKey(key).toString('hex')}` : null;
+    if (quotaId) {
+      const q = perKey.take(quotaId, now);
+      if (!q.ok) return tooMany(c, q.retryAfter, 'rate_limited');
+    }
     // Every check takes a failure slot before its first await and gives it back only on
     // success, so parallel requests from one address never run more checks than the failure
     // limit allows: at most AUTH_FAILURES_PER_MIN checks are pending at once.
     // A check that throws keeps its slot (fails closed).
     const slot = failures.take(ip, now);
-    if (!slot.ok) return tooMany(c, slot.retryAfter, 'too_many_failed_auth');
+    if (!slot.ok) {
+      if (quotaId) perKey.release(quotaId, now);
+      return tooMany(c, slot.retryAfter, 'too_many_failed_auth');
+    }
     const principal = await authenticate(c);
-    if (!principal) return unauthorized(c);
+    if (!principal) {
+      if (quotaId) perKey.release(quotaId, now);
+      return unauthorized(c);
+    }
     failures.release(ip, now);
-    const lim = perKey.take(principal.kind === 'key' ? `key:${principal.keyId}` : `session:${principal.email}`, now);
-    if (!lim.ok) return tooMany(c, lim.retryAfter, 'rate_limited');
+    if (principal.kind === 'session') {
+      const lim = perKey.take(`session:${principal.email}`, now);
+      if (!lim.ok) return tooMany(c, lim.retryAfter, 'rate_limited');
+    }
     c.set('principal', principal);
     if (principal.kind === 'key' && now - (touched.get(principal.keyId) ?? 0) >= TOUCH_EVERY_MS) {
       touched.set(principal.keyId, now);
@@ -490,6 +558,11 @@ export function createApi(deps: ApiDeps): Api {
     remember(c, { id, ...q });
     return c.json(await getProductDaily(deps.read, id, q, ctx()), 200);
   });
+  app.openapi(ROUTES.adsOverview, async (c) => {
+    const q = c.req.valid('query');
+    remember(c, q);
+    return c.json(await getAdsOverview(deps.read, q, ctx()), 200);
+  });
   app.openapi(ROUTES.campaigns, async (c) => {
     const q = c.req.valid('query');
     remember(c, q);
@@ -517,6 +590,26 @@ export function createApi(deps: ApiDeps): Api {
     return c.json(await getReviews(deps.read, q, ctx()), 200);
   });
   app.openapi(ROUTES.syncStatus, async (c) => c.json(await getSyncStatus(deps.read, {}, ctx()), 200));
+  app.openapi(ROUTES.whoami, async (c) => {
+    const p = c.get('principal');
+    const t = p.kind === 'key' ? p.token : null;
+    return c.json(
+      {
+        data: {
+          auth: p.kind,
+          token_id: t?.keyId ?? null,
+          name: t?.name ?? null,
+          kind: t?.kind ?? null,
+          scope: 'read' as const,
+          email: t ? t.email : p.kind === 'session' ? p.email : null,
+          created_at: t ? t.createdAt.toISOString() : null,
+          expires_at: t ? t.expiresAt.toISOString() : null,
+        },
+        generated_at: deps.now().toISOString(),
+      },
+      200,
+    );
+  });
   app.openapi(ROUTES.metrics, async (c) => {
     const now = deps.now();
     return c.json(

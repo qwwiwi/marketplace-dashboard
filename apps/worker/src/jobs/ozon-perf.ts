@@ -13,7 +13,8 @@ import { ozCents, ozDate, ozInt } from '../sources/ozon/parse.ts';
 import * as S from '../sources/ozon/schemas.ts';
 import { schemaDetail } from '../sources/schema-detail.ts';
 import { OZON_MAX_PAGES, chunks, inTx, markIncomplete, splitWindow, storeRawAs, windowOf, write } from './common.ts';
-import { ozTime, productsBySku } from './ozon.ts';
+import { productsBySku } from './ozon-sku.ts';
+import { ozTime } from './ozon.ts';
 import type { JobContext, JobDef } from './types.ts';
 
 async function call<Sc extends z.ZodType>(ctx: JobContext, schema: Sc, req: Omit<HttpRequest, 'host'>) {

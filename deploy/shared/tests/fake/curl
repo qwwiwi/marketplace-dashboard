@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Stand-in for curl: Caddy's admin API, the sites of the running Caddy configuration and the
+published loopback ports of the fake docker (404 without the edge secret of the same instance)."""
+import json
+import os
+import re
+import sys
+
+FX = os.environ["FX"]
+args = sys.argv[1:]
+url = next(a for a in args if re.match(r"https?://", a))
+
+
+def answer(code: int, body: str = "") -> None:
+    sys.stdout.write(f"{code:03d}" if "-w" in args else body)
+    sys.exit(0)
+
+
+def read(path: str) -> str:
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+live = json.loads(read(f"{FX}/live.json"))
+if url.startswith("http://localhost:2019/"):
+    answer(200, json.dumps(live))
+host, port, path = re.match(r"https?://([^/:]+)(?::(\d+))?(/.*)?$", url).groups()
+if host != "127.0.0.1":
+    # The closed paths of mpdash.caddy; its real routes are tested by test-mpdash-caddy-routes.sh.
+    closed = re.match(r"/rest/|/auth/v1/(signup|token|oauth/)", path) or (host.startswith("mcp.") and path == "/")
+    answer(0 if host not in live["sites"] else 404 if closed else 401 if path == "/mcp" else 200)
+docker = json.loads(read(f"{FX}/docker.json")) if os.path.exists(f"{FX}/docker.json") else {"containers": []}
+hit = [c for c in docker["containers"] if c["running"] and int(port) in [p[0] for p in c["ports"]]]
+if not hit:
+    answer(0)
+svc, project = hit[0]["service"], hit[0]["project"]
+if svc == "api-gw":
+    answer(200)
+secret = re.search(r"^MPDASH_EDGE_SECRET=(.*)$", read(f"{os.environ['FAKE_SRV']}/{project}/secrets/stack.env"), re.M).group(1)
+if not any(f"X-Mpdash-Edge: {secret}\n" in read(a[1:]) for a in args if a.startswith("@")):
+    answer(404)
+if svc == "mcp":
+    answer(200 if "well-known" in path else 401)
+answer(401 if svc == "api" else 200 if path == "/login" else 307)

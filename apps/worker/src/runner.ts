@@ -2,6 +2,7 @@
 // (3.3: not finished in time -> partial, the cursor only covers committed pages) and the
 // closed error-code list (0011). The thrown value itself never reaches SQL or the logs; only
 // the cleaned error answer of the marketplace is kept, in error_detail (0016).
+import { jobEnabled, marketplaceOfJob } from '../../../packages/queries/src/marketplaces.ts';
 import { ensureAccountByKey, type Sql } from './db/index.ts';
 import { WorkerError, probeError, toWorkerError, type ErrorCode } from './errors.ts';
 import { MART_JOB } from './jobs/mart.ts';
@@ -16,9 +17,19 @@ import type { OzonApi, OzonSellerApi } from './sources/ozon/api.ts';
 import type { WbApi } from './sources/wb/api.ts';
 import { addDays, mskDate, mskDayStart } from './time.ts';
 
-export const JOBS: ReadonlyMap<string, JobDef> = new Map(
-  [...WB_JOBS, ...OZON_JOBS, ...OZON_PERF_JOBS, MART_JOB, ...QA_JOBS, ...OPS_JOBS].map((j) => [j.name, j]),
-);
+const ALL_JOBS: readonly JobDef[] = [...WB_JOBS, ...OZON_JOBS, ...OZON_PERF_JOBS, MART_JOB, ...QA_JOBS, ...OPS_JOBS];
+
+/** Every job name the code knows: the schedule file is one for all installations. */
+export const JOB_NAMES: ReadonlySet<string> = new Set(ALL_JOBS.map((j) => j.name));
+
+/**
+ * The jobs of this installation. A job of a marketplace it does not have is not here, so it
+ * cannot be planned, queued, retried, started by hand or recorded.
+ */
+export const JOBS: ReadonlyMap<string, JobDef> = new Map(ALL_JOBS.filter((j) => jobEnabled(j.source, j.name)).map((j) => [j.name, j]));
+
+/** The jobs it does not have: what they left in the database is not touched, not even at start. */
+export const DISABLED_JOB_NAMES: readonly string[] = [...JOB_NAMES].filter((name) => !JOBS.has(name));
 
 /** Namespace of our advisory locks (first key of pg_try_advisory_lock(int, int)). */
 const LOCK_NS = 20_261_127;
@@ -28,8 +39,8 @@ export interface WorkerDeps {
   wb: WbApi;
   ozon: OzonSellerApi;
   ozonPerf: OzonApi;
-  /** WB cabinet. */
-  accountId: number;
+  /** WB cabinet; null in an installation without WB. */
+  accountId: number | null;
   /** Ozon cabinet (Seller + Performance); created on the first Ozon job when not set. */
   ozonAccountId?: number;
   ozonAccountName?: string;
@@ -38,6 +49,16 @@ export interface WorkerDeps {
   now: () => Date;
   wbKeyFile: string;
   jobTimeoutMs: number;
+  /** Ozon data comes from a collector (src/ingest): no Ozon job is planned or queued here. */
+  ozonIngest?: boolean;
+  /** Time a successful run is recorded with, when it is not the moment it ended (src/ingest). */
+  finishedAt?: () => Date;
+}
+
+/** The jobs this worker starts by itself: in ingest mode the Ozon ones run only on a unit. */
+export function ownJob(deps: Pick<WorkerDeps, 'ozonIngest'>, name: string): boolean {
+  const job = JOBS.get(name);
+  return job !== undefined && !(deps.ozonIngest === true && (job.source === 'ozon' || job.source === 'ozon_perf'));
 }
 
 export type RunStatus = 'ok' | 'partial' | 'skipped' | 'error';
@@ -73,6 +94,28 @@ export function resolveWindow(job: JobDef, mode: Mode, params: JobParams, now: D
   return { from, to };
 }
 
+/** error_detail of a run closed by failStaleRuns (error = 'cancelled', a code of the closed list). */
+export const STALE_RUN_DETAIL = 'worker restarted: the run was interrupted before it finished';
+
+/**
+ * Runs left 'running' by a worker that died (out of memory, kill) are closed as
+ * error / cancelled, so status pages and the next schedule do not see them as in progress.
+ * A run whose job lock is still held (a `worker job` process alive next to the scheduler)
+ * is left alone: the advisory lock tells a live run from a dead one. So are the runs of a
+ * marketplace this installation does not have. Returns the count.
+ */
+export async function failStaleRuns(sql: Sql): Promise<number> {
+  const n = await sql.begin(async (tx) => {
+    const res = await tx`
+      update ops.sync_run set status = 'error', error = 'cancelled', error_detail = ${STALE_RUN_DETAIL}, finished_at = now()
+      where status = 'running' and job <> all(${[...DISABLED_JOB_NAMES]}::text[])
+        and pg_try_advisory_xact_lock(${LOCK_NS}, hashtext(job))`;
+    return res.count;
+  });
+  if (n > 0) log('job.stale_closed', { tasks: n });
+  return n;
+}
+
 export async function runJob(deps: WorkerDeps, name: string, mode: Mode, params: JobParams = {}): Promise<RunResult> {
   const job = JOBS.get(name);
   if (!job) throw new WorkerError('internal');
@@ -100,9 +143,14 @@ export async function runJob(deps: WorkerDeps, name: string, mode: Mode, params:
   }
 }
 
-/** WB jobs (and mart/qa/ops) get the WB cabinet; ozon.* and ozon_perf.* the Ozon cabinet. */
+/** WB jobs get the WB cabinet, ozon.* and ozon_perf.* the Ozon cabinet; mart, qa and ops jobs of no marketplace read none. */
 async function accountFor(deps: WorkerDeps, job: JobDef): Promise<number> {
-  if (job.source !== 'ozon' && job.source !== 'ozon_perf') return deps.accountId;
+  const marketplace = marketplaceOfJob(job.source, job.name);
+  if (marketplace !== 'ozon') {
+    if (deps.accountId !== null) return deps.accountId;
+    if (marketplace === null) return 0;
+    throw new WorkerError('internal');
+  }
   if (deps.ozonAccountId !== undefined) return deps.ozonAccountId;
   // Created atomically by its Client-Id: parallel first runs of Seller and
   // Performance jobs end in the same row.
@@ -173,10 +221,11 @@ async function runLocked(
     clearTimeout(timer);
   }
 
+  const finishedAt = status === 'ok' && deps.finishedAt ? deps.finishedAt().toISOString() : null;
   try {
     await deps.sql`
       update ops.sync_run set
-        status = ${status}, finished_at = now(), rows_raw = ${ctx.counters.rowsRaw},
+        status = ${status}, finished_at = coalesce(${finishedAt}::timestamptz, now()), rows_raw = ${ctx.counters.rowsRaw},
         rows_upserted = ${ctx.counters.rowsUpserted}, error = ${error}, http_status = ${httpStatus},
         error_detail = ${detail},
         window_from = coalesce(${ctx.from ? mskDayStart(ctx.from).toISOString() : null}::timestamptz, window_from),

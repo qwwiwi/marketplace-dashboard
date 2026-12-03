@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Stand-in for systemctl: every unit is active, enabled units are kept in $FX/enabled, `reload
+caddy` goes to the fake caddy. Only the verbs the scripts may use exist: a restart, or a start or stop
+of docker / caddy, is refused and logged. The dependencies of the units are what the last daemon-reload
+read ($FX/deps.json); a stop passes on along them, and $FX/docker-stopped appears when it reaches Docker."""
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+FX = os.environ["FX"]
+args = sys.argv[1:]
+units = os.environ["MPDASH_SYSTEMD_DIR"]
+
+
+def run_unit(name: str) -> int:
+    """Start a oneshot unit like systemd: only its own Environment= and the host's paths, `$$` is
+    `$`; if a command fails, the unit of OnFailure= runs and the start has failed."""
+    lines = []
+    if os.path.exists(f"{units}/{name}"):
+        with open(f"{units}/{name}") as fh:
+            lines = fh.read().splitlines()
+    keep = ("PATH", "HOME", "TMPDIR", "FX", "FAKE_SRV", "MPDASH_SRV_DIR", "MPDASH_SYSTEMD_DIR", "MPDASH_CRON_DIR", "MPDASH_LOCK_DIR",
+            "MPDASH_CADDYFILE", "MPDASH_FW_IPV6_PROC", "MPDASH_SYS_NET", "MPDASH_PROC_MEMINFO")
+    env = {k: v for k, v in os.environ.items() if k in keep}
+    env.update(line.split("=", 1)[1].split("=", 1) for line in lines if line.startswith("Environment="))
+    commands = [line.split("=", 1)[1] for line in lines if line.startswith("ExecStart=")]
+    rc = 0 if commands else 5
+    for line in commands:
+        try:
+            rc = rc or subprocess.call([w.replace("$$", "$") for w in shlex.split(line)], env=env)
+        except OSError:
+            rc = 203
+    with open(f"{FX}/active", "a") as out:
+        out.write(f"{name} {'active' if rc == 0 else 'failed'}\n")
+    for line in lines:
+        if rc and line.startswith("OnFailure="):
+            run_unit(line.split("=", 1)[1])
+    return rc
+
+
+def state_of(name: str) -> str:
+    """The last result of one of our units, active for every other unit."""
+    if not name.startswith("mpdash-fw"):
+        return "active"
+    last = "inactive"
+    if os.path.exists(f"{FX}/active"):
+        with open(f"{FX}/active") as fh:
+            for row in fh:
+                last = row.split()[1] if row.split()[0] == name else last
+    return last
+
+
+# Dependencies that pass a stop on, and their names seen from the unit that is stopped.
+PASS_ON = {"Requires": "RequiredBy", "Requisite": "RequisiteOf", "BindsTo": "BoundBy", "PartOf": "ConsistsOf",
+           "StopPropagatedFrom": "PropagatesStopTo"}
+
+
+def read_deps() -> dict:
+    """{unit: {dependency: [units]}} from the unit files and drop-ins on disk."""
+    found: dict = {"docker.service": {"Requires": ["containerd.service"]}}
+    for d, _, files in sorted(os.walk(units)):
+        for f in sorted(files):
+            unit = os.path.basename(d)[:-2] if d.endswith(".d") else f
+            with open(f"{d}/{f}") as fh:
+                for line in fh:
+                    key, _, value = line.strip().partition("=")
+                    if key in PASS_ON:
+                        found.setdefault(unit, {}).setdefault(key, []).extend(value.split())
+                    elif key == "PropagatesStopTo":
+                        for other in value.split():
+                            found.setdefault(other, {}).setdefault("StopPropagatedFrom", []).append(unit)
+    return found
+
+
+def deps() -> dict:
+    """The same as systemd has it loaded."""
+    if not os.path.exists(f"{FX}/deps.json"):
+        return {"docker.service": {"Requires": ["containerd.service"]}}
+    with open(f"{FX}/deps.json") as fh:
+        return json.load(fh)
+
+
+def stopped_with(name: str) -> set:
+    """Every unit that a stop of this one reaches."""
+    reached, todo = set(), [name]
+    while todo:
+        now = todo.pop()
+        for unit, by in deps().items():
+            if unit not in reached and any(now in v for v in by.values()):
+                reached.add(unit)
+                todo.append(unit)
+    return reached
+
+
+def show(unit: str, props: list) -> None:
+    """`show --value`: one line per property, also an empty one."""
+    for p in props:
+        have = deps().get(unit, {}).get(p, [])
+        for key, back in PASS_ON.items():
+            if p == back:
+                have = sorted(u for u, by in deps().items() if unit in by.get(key, []))
+        print(" ".join(have))
+
+
+names: set = set()
+if os.path.exists(f"{FX}/enabled"):
+    with open(f"{FX}/enabled") as fh:
+        names = set(fh.read().split())
+if args[0] not in ("is-active", "is-enabled", "show"):
+    with open(f"{FX}/calls", "a") as log:
+        log.write("systemctl " + " ".join(args) + "\n")
+if args[0] == "is-active":
+    state = state_of(args[-1])
+    if "-q" not in args:
+        print(state)
+    sys.exit(0 if state == "active" else 3)
+elif args[0] == "is-enabled":
+    print("enabled" if args[-1] in names else "disabled")
+    sys.exit(0 if args[-1] in names else 1)
+elif args[0] in ("enable", "disable"):
+    if not os.path.exists(f"{units}/{args[1]}"):
+        sys.exit(1)
+    if args[0] == "enable":
+        names.add(args[1])
+    else:
+        names.discard(args[1])
+    with open(f"{FX}/enabled", "w") as out:
+        out.write("".join(f"{n}\n" for n in sorted(names)))
+elif args[0] == "start":
+    sys.exit(run_unit(args[1]) if args[1].startswith("mpdash-fw") else 1)
+elif args[0] == "stop" and args[1].startswith("mpdash-fw"):
+    if "docker.service" in stopped_with(args[1]):
+        open(f"{FX}/docker-stopped", "w").close()
+    with open(f"{FX}/active", "a") as out:
+        out.write(f"{args[1]} inactive\n")
+elif args[0] == "show" and "NeedDaemonReload" in args:
+    print("no")
+elif args[0] == "show":
+    if os.path.exists(f"{FX}/show-fail"):
+        sys.exit(1)
+    show(args[-1], [p for i, a in enumerate(args) if args[i - 1] == "-p" for p in a.split(",")])
+elif args[0] == "daemon-reload":
+    with open(f"{FX}/deps.json", "w") as out:
+        json.dump(read_deps(), out)
+elif args == ["reload", "caddy"]:
+    sys.exit(subprocess.call(["caddy", "reload"]))
+else:
+    sys.stderr.write(f"fake systemctl: {args} is not allowed\n")
+    sys.exit(99)

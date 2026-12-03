@@ -1,0 +1,10 @@
+{
+  "0020_orders_seller_price.sql": "0022_orders_seller_price.sql",
+  "0021_product_image.sql": "0023_product_image.sql",
+  "0022_buyouts_unpriced.sql": "0024_buyouts_unpriced.sql",
+  "0023_device_login_api_journal.sql": "0025_device_login_api_journal.sql",
+  "0024_mart_finance_null.sql": "0026_mart_finance_null.sql",
+  "0025_ozon_funnel_relabel.sql": "0027_ozon_funnel_relabel.sql",
+  "0026_finance_day_only.sql": "0028_finance_day_only.sql",
+  "0027_perf_indexes.sql": "0029_perf_indexes.sql"
+}

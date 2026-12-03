@@ -1,9 +1,10 @@
 // Vibrations of the cabinet: Telegram HapticFeedback inside Telegram, navigator.vibrate in
 // Android browsers, nothing elsewhere (iOS Safari, desktop) and nothing with reduced motion.
-// Triggered by taps and their results only, never by scrolling.
+// The strong tap of the bottom menu and the tick of a chart vibrate in any browser that can.
+// Triggered by taps, their results and a finger led along a chart, never by scrolling.
 import { hasMethods, isRecord, telegramWebApp } from './telegram.ts';
 
-export type HapticKind = 'selection' | 'light' | 'success' | 'error' | 'warning';
+export type HapticKind = 'selection' | 'light' | 'heavy' | 'success' | 'error' | 'warning';
 
 /** Shortest pause between two vibrations. */
 export const MIN_GAP_MS = 80;
@@ -12,6 +13,8 @@ export const MIN_GAP_MS = 80;
 export const VIBRATE_PATTERNS: Readonly<Record<HapticKind, number | readonly number[]>> = {
   selection: 8,
   light: 14,
+  // The bottom menu.
+  heavy: 20,
   success: [14, 80, 22],
   warning: [30, 80, 30],
   error: [40, 60, 40, 60, 40],
@@ -33,7 +36,7 @@ export interface HapticsEnv {
 
 interface TelegramHaptics {
   selectionChanged: () => void;
-  impactOccurred: (style: 'light') => void;
+  impactOccurred: (style: 'light' | 'heavy') => void;
   notificationOccurred: (type: 'success' | 'error' | 'warning') => void;
 }
 
@@ -51,11 +54,11 @@ function emit(env: HapticsEnv, kind: HapticKind): void {
   const tg = telegramHaptics(env.window());
   if (tg) {
     if (kind === 'selection') tg.selectionChanged();
-    else if (kind === 'light') tg.impactOccurred('light');
+    else if (kind === 'light' || kind === 'heavy') tg.impactOccurred(kind);
     else tg.notificationOccurred(kind);
     return;
   }
-  if (!/Android/i.test(env.userAgent())) return;
+  if (kind !== 'heavy' && !/Android/i.test(env.userAgent())) return;
   const pattern = VIBRATE_PATTERNS[kind];
   env.vibrate()?.(typeof pattern === 'number' ? pattern : [...pattern]);
 }
@@ -94,6 +97,29 @@ export function createHaptics(env: HapticsEnv): (kind: HapticKind) => void {
   };
 }
 
+/** The shortest pause between two ticks of a scrub, ms: a fast finger gives a rattle, not a buzz. */
+export const TICK_GAP_MS = 30;
+
+/**
+ * The light tick of a new day under a finger on a chart (Telegram's
+ * selectionChanged), else 5 ms of navigator.vibrate where the browser has it (iOS Safari has
+ * none); nothing with reduced motion.
+ */
+export function createScrubTick(env: HapticsEnv): () => void {
+  let last = Number.NEGATIVE_INFINITY;
+  return () => {
+    try {
+      if (env.reducedMotion() || env.now() - last < TICK_GAP_MS) return;
+      last = env.now();
+      const tg = telegramHaptics(env.window());
+      if (tg) tg.selectionChanged();
+      else env.vibrate()?.(5);
+    } catch {
+      // A vibration is decoration.
+    }
+  };
+}
+
 const browserEnv: HapticsEnv = {
   window: () => (typeof window === 'undefined' ? undefined : window),
   userAgent: () => (typeof navigator === 'undefined' ? '' : navigator.userAgent),
@@ -108,9 +134,10 @@ const browserEnv: HapticsEnv = {
 };
 
 export const haptic: (kind: HapticKind) => void = createHaptics(browserEnv);
+export const scrubTick: () => void = createScrubTick(browserEnv);
 
 /** Kinds an element may declare in `data-haptic`. */
-const CLICK_KINDS: readonly HapticKind[] = ['selection', 'light', 'warning'];
+const CLICK_KINDS: readonly HapticKind[] = ['selection', 'light', 'heavy', 'warning'];
 
 /** The vibration of a tap on an element with `data-haptic`; an invalid form turns it into an error. */
 export function clickHapticKind(declared: string | null, submitsInvalidForm: boolean): HapticKind | null {

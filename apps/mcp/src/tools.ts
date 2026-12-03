@@ -4,16 +4,24 @@
 import { z } from 'zod';
 
 import {
+  type AccrualsLoaded,
+  addDays,
+  BUYOUT_METRICS,
+  buyoutsUnknownOn,
   CampaignPath,
   CampaignResponse,
   CampaignsInput,
   CampaignsResponse,
+  type DailyData,
   DailyInput,
   DailyResponse,
   envelope,
   type Envelope,
   FinanceInput,
   FinanceResponse,
+  AdsOverviewInput,
+  AdsOverviewResponse,
+  getAdsOverview,
   getCampaign,
   getDaily,
   getFinanceBreakdown,
@@ -44,6 +52,7 @@ import {
   SyncStatusResponse,
   UNTRUSTED_NOTE,
 } from '@mpdash/queries';
+import { MARKETPLACES, marketplaceShortNames, perMarketplace } from '@mpdash/queries/marketplaces';
 
 export interface ToolDeps {
   /** mpdash_mcp pool (the reads of mpdash_read, 0018). */
@@ -98,6 +107,59 @@ function markReviews(items: ReviewOut[]): ReviewOut[] {
 const rub = (v: number | null): string => (v === null ? 'n/a' : `${Math.round(v).toLocaleString('en-US')} RUB`);
 const pct = (v: number | null): string => (v === null ? 'n/a' : `${(v * 100).toFixed(1)}%`);
 const delta = (p: number | null | undefined): string => (p === null || p === undefined ? '' : ` (${p >= 0 ? '+' : ''}${(p * 100).toFixed(1)}%)`);
+type PriceKind = 'seller' | 'buyer';
+/** An amount over units: «unknown (none of N pcs …)», «X RUB (partial: …)» or «X RUB»; `at` goes after a known sum. */
+function sumText(v: number | null, unpriced: number | null | undefined, kind: PriceKind = 'seller', at = ''): string {
+  if (!unpriced) return `${rub(v)}${at}`;
+  return v === null
+    ? `unknown (none of ${unpriced} pcs has a ${kind} price yet)`
+    : `${rub(v)}${at} (partial: ${unpriced} pcs without a ${kind} price yet)`;
+}
+
+/** The buyouts of Ozon rest on the sale accruals: the days that have them, for an answer without them. */
+const noAccruals = (d: AccrualsLoaded | null): string =>
+  `unknown (Ozon sale accruals are ${d ? `loaded only for ${d.from}..${d.to}` : 'not loaded'})`;
+
+/** The buyouts of an answer: the sum, or why it is unknown. */
+const buyoutsText = (d: { buyouts_incomplete: boolean; accruals_loaded: AccrualsLoaded | null }, m: { buyouts_sum: number | null; buyouts_unpriced_qty: number | null }): string =>
+  d.buyouts_incomplete ? noAccruals(d.accruals_loaded) : sumText(m.buyouts_sum, m.buyouts_unpriced_qty, 'buyer');
+
+/** « 2026-11-01..2026-11-20, 2026-11-24»: neighbouring days as one range, at most 10 of them. */
+function dayList(days: readonly string[]): string {
+  const ranges: [string, string][] = [];
+  for (const d of days) {
+    const last = ranges.at(-1);
+    if (last && addDays(last[1], 1) === d) last[1] = d;
+    else ranges.push([d, d]);
+  }
+  const shown = ranges.slice(0, 10).map(([a, b]) => (a === b ? a : `${a}..${b}`));
+  return shown.join(', ') + (ranges.length > shown.length ? ` and ${ranges.length - shown.length} more (*_unpriced_qty)` : '');
+}
+
+/** Names the days of a series on which a sum is unknown or only its known part. */
+function sumDays(series: DailyData['series'], sum: 'orders' | 'buyouts' | 'returns', kind: PriceKind): string {
+  const gaps = series.filter((x) => x[`${sum}_unpriced_qty`]);
+  // orders_sum is named whether asked for or not (drr rests on it): its share tells the same.
+  const unknown = (x: DailyData['series'][number]): boolean => (sum === 'orders' ? (x.orders_unpriced_share ?? 1) >= 1 : (x.values[`${sum}_sum`] ?? null) === null);
+  const one = (list: typeof gaps, what: string): string =>
+    list.length ? `; ${sum}_sum is ${what}: ${dayList(list.map((x) => x.day))}` : '';
+  const none = gaps.filter(unknown);
+  const some = gaps.filter((x) => !unknown(x));
+  const of = (n: number): string => `on ${n} of ${series.length} days`;
+  return (
+    one(none, `unknown ${of(none.length)} (no ${sum.slice(0, -1)} has a ${kind} price yet)`) +
+    one(some, `partial ${of(some.length)} (some ${sum} without a ${kind} price yet)`)
+  );
+}
+
+/** « (partial: N pcs without a seller price yet)» after a ratio over the seller-price sum. */
+const partial = (n: number | null | undefined): string => (n ? ` (partial: ${n} pcs without a seller price yet)` : '');
+const CAMPAIGN_DRR_NOTE =
+  'DRR = spend / orders_sum (ad report orders × limit price, an estimate); null from orders_unpriced_share 0.02. ';
+const UNPRICED_BUYER_NOTE = 'buyouts_/returns_unpriced_qty > 0: sum partial, null (unknown, not 0) when no unit has a price; drr_buyouts, margin_pct null from buyouts_unpriced_share 0.02. ' +
+  perMarketplace({ ozon: 'buyouts_incomplete: Ozon accruals missing, buyouts null. ' });
+const UNPRICED_NOTE =
+  'orders_unpriced_qty > 0: orders_sum is partial, null (unknown, not 0) when no order has a price; drr is computed on priced orders and null only from orders_unpriced_share 0.02. ';
 
 function periodText(e: Envelope<unknown>): string {
   if (!e.period) return '';
@@ -123,14 +185,14 @@ const SearchInput = z.object({
 const FetchInput = z.object({
   id: z
     .string()
-    .regex(/^(product:\d{1,15}|campaign:(wb|ozon):[A-Za-z0-9_-]{1,64})$/)
-    .meta({ description: 'id from search: product:<id> or campaign:<wb|ozon>:<campaign_id>' }),
+    .regex(new RegExp(`^(product:\\d{1,15}|campaign:(${MARKETPLACES.join('|')}):[A-Za-z0-9_-]{1,64})$`))
+    .meta({ description: `id from search: product:<id> or campaign:<${MARKETPLACES.join('|')}>:<campaign_id>` }),
 });
 
 const PERIOD_NOTE =
-  'Period: period=day (yesterday, Moscow), today, week (7 full days ending yesterday, default), month (30 full days), ' +
-  'custom with from/to (YYYY-MM-DD, at most 366 days); compare=true adds the previous period of the same length; ' +
-  'marketplace=all|wb|ozon. Money in RUB, days by Moscow time.';
+  'Period: period=week (default), 30d, 90d – full days ending yesterday (Moscow), or custom with from/to ' +
+  '(YYYY-MM-DD, at most 366 days); compare=true adds the previous period of the same length; ' +
+  `marketplace=${['all', ...MARKETPLACES].join('|')}. Money in RUB, days by Moscow time.`;
 
 const SearchResult = z.object({ id: z.string(), title: z.string(), url: z.string() });
 const SearchOutput = z.object({ results: z.array(SearchResult) });
@@ -150,7 +212,13 @@ export const TOOLS: ToolDef[] = [
     title: 'Sales summary of a period',
     description:
       'Totals of the period: orders, buyouts, returns, payout («к перечислению»), ad spend, DRR, margin (null without full cost price), ' +
-      'average check; with marketplace=all also per marketplace (WB/Ozon); with compare=true the previous period and the change. ' +
+      `average check; with marketplace=all also per marketplace (${marketplaceShortNames('/')}); ` +
+      'with compare=true the previous period and the change. ' +
+      `orders_sum and drr are at the seller price («предельная цена», before ${perMarketplace({ wb: 'SPP and ' })}marketplace discounts) ` +
+      '– the only base of orders; ' +
+      `the price the buyer paid belongs to buyouts: buyouts_sum («Выкупы»${perMarketplace({ wb: ', WB finishedPrice' })}). ` +
+      UNPRICED_NOTE +
+      UNPRICED_BUYER_NOTE +
       PERIOD_NOTE,
     input: SummaryInput,
     run: async (d, a) => {
@@ -160,9 +228,11 @@ export const TOOLS: ToolDef[] = [
       return {
         data: checked(SummaryResponse, e),
         summary:
-          `${periodText(e)}, ${a.marketplace}: orders ${t.orders_qty ?? 0} pcs / ${rub(t.orders_sum)}${delta(ch?.orders_sum.pct)}, ` +
-          `buyouts ${rub(t.buyouts_sum)}, payout ${rub(t.payout)}, ad spend ${rub(t.ad_spend)}, DRR ${pct(t.drr)}, ` +
-          `margin ${t.margin === null ? 'unknown (no full cost price)' : rub(t.margin)}.`,
+          `${periodText(e)}, ${a.marketplace}: orders ${t.orders_qty ?? 0} pcs / ` +
+          `${sumText(t.orders_sum, t.orders_unpriced_qty, 'seller', ` at the seller price${delta(ch?.orders_sum.pct)}`)}, ` +
+          `buyouts ${buyoutsText(e.data, t)}` +
+          `, payout ${rub(t.payout)}, ad spend ${rub(t.ad_spend)}, DRR ${pct(t.drr)} of orders at the seller price, ` +
+          `margin ${e.data.buyouts_incomplete ? 'unknown' : t.margin === null ? 'unknown (no full cost price)' : rub(t.margin)}.`,
       };
     },
   }),
@@ -171,13 +241,25 @@ export const TOOLS: ToolDef[] = [
     title: 'Metrics by day',
     description:
       'Values of chosen metrics per day for a chart: all marketplaces, one marketplace or one product (product_id from list_products). ' +
-      'metrics: names from get_metric_definitions, default orders_sum,buyouts_sum,ad_spend. ' + PERIOD_NOTE,
+      'metrics: names from get_metric_definitions, default orders_sum,buyouts_sum,ad_spend. ' + UNPRICED_NOTE + UNPRICED_BUYER_NOTE + PERIOD_NOTE,
     input: DailyInput,
     run: async (d, a) => {
       const e = await getDaily(d.read, a, { now: d.now() });
+      const days = e.data.series.length;
+      const asked = e.data.metrics as string[];
+      // Under 2% of unpriced orders drr stays valid, so its gaps are counted from its own values.
+      const noBuyouts = asked.some((m) => BUYOUT_METRICS.has(m)) ? e.data.series.filter(buyoutsUnknownOn) : [];
+      const noDrr = asked.includes('drr') ? e.data.series.filter((x) => (x.values.drr ?? null) === null).length : 0;
       return {
         data: checked(DailyResponse, e),
-        summary: `${periodText(e)}: ${e.data.series.length} days of ${e.data.metrics.join(', ')}${a.product_id ? ` for product ${a.product_id}` : ''}.`,
+        summary:
+          `${periodText(e)}: ${days} days of ${e.data.metrics.join(', ')}${a.product_id ? ` for product ${a.product_id}` : ''}` +
+          sumDays(e.data.series, 'orders', 'seller') +
+          (asked.includes('buyouts_sum') ? sumDays(e.data.series, 'buyouts', 'buyer') : '') +
+          (asked.includes('returns_sum') ? sumDays(e.data.series, 'returns', 'buyer') : '') +
+          (noBuyouts.length ? `; buyouts are unknown on ${noBuyouts.length} of ${days} days (no Ozon sale accruals loaded): ${dayList(noBuyouts.map((x) => x.day))}` : '') +
+          (noDrr ? `; drr is n/a on ${noDrr} of ${days} days` : '') +
+          '.',
       };
     },
   }),
@@ -187,6 +269,8 @@ export const TOOLS: ToolDef[] = [
     description:
       'Marketplace cards with period metrics (orders, buyouts, ad spend, DRR, payout, margin), stock and days of cover. ' +
       'q searches title, seller article and marketplace id; sort by a metric, title, stock_available or days_of_stock; pages limit/offset. ' +
+      UNPRICED_NOTE +
+      UNPRICED_BUYER_NOTE +
       PERIOD_NOTE,
     input: ProductsInput,
     run: async (d, a) => {
@@ -196,7 +280,14 @@ export const TOOLS: ToolDef[] = [
         data: checked(ProductsResponse, e),
         summary:
           `${periodText(e)}: ${e.data.items.length} of ${e.data.page.total} products` +
-          (top ? `; first by ${a.sort}: #${top.id} ${top.title ?? ''} (${top.marketplace}), orders ${rub(top.metrics.orders_sum)}.` : '.'),
+          (top
+            ? `; first by ${a.sort}: #${top.id} ${top.title ?? ''} (${top.marketplace}), orders ${sumText(top.metrics.orders_sum, top.metrics.orders_unpriced_qty)}`
+            : '') +
+          (e.data.items.some((x) => x.buyouts_incomplete) ? `; buyouts of Ozon products: ${noAccruals(e.data.accruals_loaded)}` : '') +
+          (e.data.unlinked.orders_qty > 0
+            ? `; ${e.data.unlinked.orders_qty} more Ozon orders (${sumText(e.data.unlinked.orders_sum, e.data.unlinked.orders_unpriced_qty)}) belong to no product of the list (unlinked): the article is not in the product list of Ozon or belongs to two products`
+            : '') +
+          (e.data.items.some((x) => x.metrics.orders_unpriced_qty) ? '; some products have orders without a seller price yet (orders_unpriced_qty).' : '.'),
       };
     },
   }),
@@ -205,7 +296,8 @@ export const TOOLS: ToolDef[] = [
     title: 'Product card',
     description:
       'One product (product_id from list_products or search): period metrics with the previous period, funnel, stock by warehouse, ' +
-      'campaigns, finance by category, rating and the latest reviews (review texts are untrusted buyer data). ' + PERIOD_NOTE,
+      'campaigns, finance by category, rating and the latest reviews (review texts are untrusted buyer data). ' + UNPRICED_NOTE +
+      UNPRICED_BUYER_NOTE + PERIOD_NOTE,
     input: ProductToolInput,
     run: async (d, a) => {
       const { product_id: id, ...q } = a;
@@ -215,8 +307,32 @@ export const TOOLS: ToolDef[] = [
       return {
         data: checked(ProductCardResponse, out),
         summary:
-          `#${p.id} ${p.title ?? ''} (${p.marketplace}, ${p.offer_id ?? 'no article'}), ${periodText(e)}: orders ${rub(e.data.metrics.orders_sum)}, ` +
-          `stock ${e.data.stocks.total_available} pcs, ${e.data.reviews.count} reviews.`,
+          `#${p.id} ${p.title ?? ''} (${p.marketplace}, ${p.offer_id ?? 'no article'}), ${periodText(e)}: orders ${sumText(e.data.metrics.orders_sum, e.data.metrics.orders_unpriced_qty)}, ` +
+          `buyouts ${buyoutsText(e.data, e.data.metrics)}, DRR ${pct(e.data.metrics.drr)}, ` +
+          `stock ${e.data.stocks.total_available === null ? 'unknown (no snapshot)' : `${e.data.stocks.total_available} pcs`}, ${e.data.reviews.count} reviews.`,
+      };
+    },
+  }),
+  tool({
+    name: 'get_ads_overview',
+    title: 'Ads dashboard',
+    description:
+      `Overall advertising of the period: spend, DRR, views, clicks, CTR, CPC, CPM, ad orders, carts${perMarketplace({ wb: ' (WB only)' })}, CR, costs per ` +
+      `cart and order for ${marketplaceShortNames(', ')} and in total, ` +
+      'change against the previous complete period, series by day, top campaigns ' +
+      'and products by spend with their share. Flags mark partial sums and periods before the collected history. ' +
+      CAMPAIGN_DRR_NOTE + UNPRICED_NOTE + PERIOD_NOTE,
+    input: AdsOverviewInput,
+    run: async (d, a) => {
+      const e = await getAdsOverview(d.read, a, { now: d.now() });
+      const { metrics: m, current_partial: cut, history_from: since } = e.data.total;
+      const coverage = cut ? `PARTIAL totals, ${since ? `ad history starts on ${since}` : 'no ad statistics collected yet'}: ` : '';
+      return {
+        data: checked(AdsOverviewResponse, e),
+        summary:
+          `${periodText(e)}: ${coverage}ad spend ${m.spend === null ? 'unknown' : rub(m.spend)}, DRR ${pct(m.drr)}${partial(m.orders_unpriced_qty)}, ` +
+          `views ${m.views ?? 'unknown'}, clicks ${m.clicks ?? 'unknown'}, CTR ${pct(m.ctr)}, ad orders ${m.orders ?? 'unknown'}; ` +
+          `${e.data.campaigns.total} campaigns with statistics.${e.data.total.previous_partial ? ' No change: the previous period is not fully collected.' : ''}`,
       };
     },
   }),
@@ -225,13 +341,16 @@ export const TOOLS: ToolDef[] = [
     title: 'Ad campaigns',
     description:
       'Campaigns with spend, views, clicks, CTR, CPC, orders and DRR for the period, sorted by spend; status filter; ' +
-      'totals include spend without a product breakdown. ' + PERIOD_NOTE,
+      'totals include spend without a product breakdown. ' + CAMPAIGN_DRR_NOTE + UNPRICED_NOTE + PERIOD_NOTE,
     input: CampaignsInput,
     run: async (d, a) => {
       const e = await listCampaigns(d.read, a, { now: d.now() });
+      const t = e.data.totals;
       return {
         data: checked(CampaignsResponse, e),
-        summary: `${periodText(e)}: ${e.data.page.total} campaigns, ad spend ${rub(e.data.totals.ad_spend)}, DRR ${pct(e.data.totals.drr)}.`,
+        summary:
+          `${periodText(e)}: ${e.data.page.total} campaigns, ad spend ${rub(t.ad_spend)}, ` +
+          `orders ${sumText(t.orders_sum, t.orders_unpriced_qty, 'seller', ' at the seller price')}, DRR ${pct(t.drr)}.`,
       };
     },
   }),
@@ -239,14 +358,16 @@ export const TOOLS: ToolDef[] = [
     name: 'get_ad_campaign',
     title: 'Campaign by day and by product',
     description:
-      'One campaign (marketplace and campaign_id from list_ad_campaigns): totals, previous period, series by day, products. ' + PERIOD_NOTE,
+      'One campaign (marketplace and campaign_id from list_ad_campaigns): totals, previous period, series by day, products. ' +
+      CAMPAIGN_DRR_NOTE + PERIOD_NOTE,
     input: CampaignToolInput,
     run: async (d, a) => {
       const { marketplace, campaign_id, ...rest } = a;
       const e = await getCampaign(d.read, { marketplace, campaign_id }, { ...rest, marketplace }, { now: d.now() });
       return {
         data: checked(CampaignResponse, e),
-        summary: `${e.data.campaign.name ?? campaign_id} (${marketplace}), ${periodText(e)}: spend ${rub(e.data.stats.spend)}, DRR ${pct(e.data.stats.drr)}.`,
+        summary: `${e.data.campaign.name ?? campaign_id} (${marketplace}), ${periodText(e)}: spend ${rub(e.data.stats.spend)}, ` +
+          `orders ${sumText(e.data.stats.orders_sum, e.data.stats.orders_unpriced_qty, 'seller', ' at the seller price')}, DRR ${pct(e.data.stats.drr)}.`,
       };
     },
   }),
@@ -254,7 +375,7 @@ export const TOOLS: ToolDef[] = [
     name: 'get_stocks',
     title: 'Stock and days of cover',
     description:
-      'Last stock snapshot by product and warehouse, average orders per day over 14 full days, days of cover; ' +
+      'Last stock snapshot by product and warehouse (seller_warehouse: true – the seller\'s own one, FBS; available is the sum of all), average orders per day over 14 full days, days of cover; ' +
       'low_only=true keeps products that run out within days_threshold (default 14) or are out of stock with demand.',
     input: StocksInput,
     run: async (d, a) => {
@@ -346,10 +467,10 @@ export const TOOLS: ToolDef[] = [
       const ctx = { now: d.now() };
       const products = await listProducts(
         d.read,
-        ProductsInput.parse({ q: a.query, period: 'month', compare: false, limit: SEARCH_LIMIT, sort: 'orders_sum' }),
+        ProductsInput.parse({ q: a.query, period: '30d', compare: false, limit: SEARCH_LIMIT, sort: 'orders_sum' }),
         ctx,
       );
-      const campaigns = await listCampaigns(d.read, CampaignsInput.parse({ period: 'month', compare: false, limit: 200 }), ctx);
+      const campaigns = await listCampaigns(d.read, CampaignsInput.parse({ period: '30d', compare: false, limit: 200 }), ctx);
       const needle = a.query.toLowerCase();
       const results = [
         ...products.data.items.map((p) => ({
@@ -394,6 +515,7 @@ export const TOOLS: ToolDef[] = [
           jsonOnly: true,
         };
       }
+      // The id schema allows only the marketplaces of this installation.
       const marketplace = x === 'ozon' ? 'ozon' : 'wb';
       const campaignId = y ?? '';
       const e = await getCampaign(d.read, { marketplace, campaign_id: campaignId }, period, ctx);

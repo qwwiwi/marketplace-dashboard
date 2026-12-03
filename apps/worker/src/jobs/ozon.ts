@@ -8,13 +8,16 @@ import type { z } from 'zod';
 
 import { readCursor, writeCursor, type Db, type Row, type UpsertSpec } from '../db/index.ts';
 import { WorkerError } from '../errors.ts';
+import { log } from '../log.ts';
 import { fromCents } from '../money.ts';
 import type { HttpResponse, Route } from '../sources/http.ts';
 import { OZON_HOSTS, ozonEndpointLabel } from '../sources/ozon/endpoints.ts';
-import { ozCents, ozRub } from '../sources/ozon/parse.ts';
+import { ozBuyerRub, ozCents, ozInt, ozRub } from '../sources/ozon/parse.ts';
 import * as S from '../sources/ozon/schemas.ts';
+import { ozonPhoto } from '../sources/photo.ts';
 import { addDays, mskDate, mskDayStart, parseWbTime } from '../time.ts';
-import { OZON_MAX_PAGES, addRefs, chunks, inTx, markIncomplete, nextToken, storeRawAs, windowOf, write } from './common.ts';
+import { OZON_MAX_PAGES, addRefs, chunks, inTx, markFinanceDays, markIncomplete, nextToken, storeRawAs, windowOf, write } from './common.ts';
+import { linkSkus, productsBySku, setCardSkus, setListed } from './ozon-sku.ts';
 import type { JobContext, JobDef } from './types.ts';
 
 // --- helpers ----------------------------------------------------------------------------
@@ -39,18 +42,6 @@ export function ozTime(s: string): string {
   }
 }
 
-/** Product ids by Ozon sku (core.product_ref 'ozon_sku', filled by ozon.products). */
-export async function productsBySku(db: Db, accountId: number, skus: readonly (string | null | undefined)[]): Promise<Map<string, number>> {
-  const ids = [...new Set(skus.filter((s): s is string => typeof s === 'string' && s !== ''))];
-  const map = new Map<string, number>();
-  if (ids.length === 0) return map;
-  const got = await db<{ ref_value: string; product_id: string }[]>`
-    select ref_value, product_id from core.product_ref
-    where account_id = ${accountId} and ref_type = 'ozon_sku' and ref_value = any(${ids}::text[])`;
-  for (const r of got) map.set(r.ref_value, Number(r.product_id));
-  return map;
-}
-
 const today = (ctx: JobContext): string => mskDate(ctx.now());
 
 function eachDay(from: string, to: string): string[] {
@@ -64,9 +55,71 @@ function eachDay(from: string, to: string): string[] {
 const ORDER_SPEC: UpsertSpec = {
   table: 'core.order_line',
   conflict: ['account_id', 'order_key'],
-  compare: ['product_id', 'ordered_at', 'scheme', 'warehouse', 'region', 'quantity', 'price_full', 'price_buyer',
+  compare: ['product_id', 'offer_id', 'ordered_at', 'scheme', 'warehouse', 'region', 'quantity', 'price_full', 'price_seller', 'price_buyer',
     'status', 'cancelled_at', 'source_updated'],
+  // A later list without customer_price (or financial_data) keeps the known price,
+  // but only for the same quantity: a line total of 2 pcs is never kept for 1 pc.
+  keep: ['price_seller', 'price_buyer'],
+  keepWhileSame: ['quantity'],
+  // The article is optional in the answer, and it is all that tells whose an old sku is.
+  keepAlways: ['offer_id'],
 };
+// A line whose seller price is (in part) the products[].price fallback: it fills an unknown price
+// or another quantity, never replaces a known one.
+const ORDER_FALLBACK_SPEC: UpsertSpec = { ...ORDER_SPEC, keepStored: ['price_seller'] };
+
+type FinancialLine = NonNullable<NonNullable<S.OzonPosting['financial_data']>['products']>[number];
+
+/**
+ * financial_data line of each posting product. By position when both lists have the
+ * same length and no position contradicts its sku or quantity (FBS lines carry one); otherwise
+ * by product_id = sku and the same quantity first (two lines of one sku in another order), then
+ * by product_id alone in list order; each line is taken once (the same sku twice gets two
+ * different lines, never one line twice). A product left without a line then takes the line
+ * without product_id at its own position when both lists have the same length (products
+ * [A, B, C], lines [B, A, no id] – C keeps its line). A product without any line gets
+ * null.
+ */
+export function financialLines(
+  fin: readonly FinancialLine[],
+  products: readonly { sku: string; quantity: number }[],
+): (FinancialLine | null)[] {
+  const noId = (f: FinancialLine | undefined): boolean => f !== undefined && (f.product_id === null || f.product_id === undefined);
+  const qtyOf = (f: FinancialLine): number | null => (f.quantity === null || f.quantity === undefined ? null : Number(f.quantity));
+  const fits = (f: FinancialLine | undefined, p: { sku: string; quantity: number }): boolean =>
+    f !== undefined && (noId(f) || f.product_id === p.sku) && (qtyOf(f) === null || qtyOf(f) === p.quantity);
+  const aligned = fin.length === products.length;
+  if (aligned && products.every((p, i) => fits(fin[i], p))) return products.map((_, i) => fin[i] ?? null);
+  const used = new Set<number>();
+  const take = (match: (f: FinancialLine) => boolean): FinancialLine | null => {
+    const j = fin.findIndex((f, k) => !used.has(k) && match(f));
+    if (j < 0) return null;
+    used.add(j);
+    return fin[j] ?? null;
+  };
+  // Every exact match before any product takes a line of another quantity.
+  const exact = products.map((p) => take((f) => f.product_id === p.sku && qtyOf(f) === p.quantity));
+  const bySku = products.map((p, i) => exact[i] ?? take((f) => f.product_id === p.sku));
+  if (!aligned) return bySku;
+  // Lists of the same length: the no-id line at the product's own position first, then the
+  // products still without a line take the unused no-id lines in order when the counts match
+  // (products [A, B], lines [B, no id]: A takes the no-id line).
+  const out = bySku.map((f, i) => {
+    if (f !== null || used.has(i) || !noId(fin[i])) return f;
+    used.add(i);
+    return fin[i] ?? null;
+  });
+  const left = out.flatMap((f, i) => (f === null ? [i] : []));
+  const spare = fin.flatMap((f, k) => (!used.has(k) && noId(f) ? [k] : []));
+  if (left.length === spare.length) {
+    for (const [n, i] of left.entries()) out[i] = fin[spare[n] ?? -1] ?? null;
+  }
+  return out;
+}
+
+function lineTotal(price: bigint | null, qty: number): bigint | null {
+  return price === null ? null : price * BigInt(qty);
+}
 
 /** Ozon posting status -> order_line.status (ASSUMED status names). */
 export function postingStatus(s: string): string {
@@ -113,29 +166,40 @@ async function postingsJob(ctx: JobContext, scheme: 'FBO' | 'FBS'): Promise<void
     await inTx(ctx, async (tx) => {
       const rawId = await storeRaw(ctx, tx, { ...res, json: withoutBuyerData(res.json) });
       const products = await productsBySku(tx, ctx.accountId, postings.flatMap((p) => p.products.map((x) => x.sku)));
-      const rows = new Map<string, { row: Row; qty: number; cents: bigint | null }>();
+      const rows = new Map<string, { row: Row; qty: number; seller: bigint | null; buyer: bigint | null; fallback: boolean }>();
       for (const p of postings) {
         const at = p.created_at ?? p.in_process_at;
         if (!at) throw new WorkerError('bad_response');
-        for (const x of p.products) {
+        const fin = financialLines(p.financial_data?.products ?? [], p.products);
+        for (const [i, x] of p.products.entries()) {
           const key = `${p.posting_number}:${x.sku}`;
-          const price = ozCents(x.price);
-          const line = price === null ? null : price * BigInt(x.quantity);
+          const f = fin[i] ?? null;
+          // Seller price (предельная цена): financial_data price; products[].price only when the
+          // answer gives no financial price.
+          const finPrice = ozRub(f?.price);
+          const fallback = finPrice === null;
+          const seller = lineTotal(finPrice ?? ozRub(x.price), x.quantity);
+          const buyer = lineTotal(ozBuyerRub(f?.customer_price), x.quantity);
           const cur = rows.get(key);
           if (cur) {
             // The same sku twice in one posting: one line, quantities and sums added.
             cur.qty += x.quantity;
-            cur.cents = cur.cents === null || line === null ? null : cur.cents + line;
+            cur.seller = cur.seller === null || seller === null ? null : cur.seller + seller;
+            cur.buyer = cur.buyer === null || buyer === null ? null : cur.buyer + buyer;
+            cur.fallback ||= fallback;
             continue;
           }
           rows.set(key, {
             qty: x.quantity,
-            cents: line,
+            seller,
+            buyer,
+            fallback,
             row: {
               account_id: ctx.accountId,
               marketplace: 'ozon',
               order_key: key,
               product_id: products.get(x.sku) ?? null,
+              offer_id: x.offer_id || null,
               ordered_at: ozTime(at),
               scheme,
               warehouse: p.analytics_data?.warehouse_name ?? null,
@@ -151,29 +215,99 @@ async function postingsJob(ctx: JobContext, scheme: 'FBO' | 'FBS'): Promise<void
           });
         }
       }
-      // price_buyer is the line total (price x quantity): mart orders_sum sums it.
-      const out = [...rows.values()].map((r) => ({ ...r.row, quantity: r.qty, price_buyer: r.cents === null ? null : fromCents(r.cents) }));
-      await write(ctx, tx, ORDER_SPEC, out);
+      // Line totals (price x quantity): mart orders_sum sums price_seller, orders_sum_buyer price_buyer.
+      const money = (c: bigint | null): string | null => (c === null ? null : fromCents(c));
+      for (const [spec, fallback] of [[ORDER_SPEC, false], [ORDER_FALLBACK_SPEC, true]] as const) {
+        const out = [...rows.values()]
+          .filter((r) => r.fallback === fallback)
+          .map((r) => ({ ...r.row, quantity: r.qty, price_seller: money(r.seller), price_buyer: money(r.buyer) }));
+        await write(ctx, tx, spec, out);
+      }
     });
     const next = nextToken(ctx, data?.has_next ?? false, data?.cursor ?? '', cursor);
     if (next === null) break;
     cursor = next;
   }
+  await inTx(ctx, (tx) => linkSkus(ctx, tx, 'ozon.postings'));
 }
 
-// --- 3: stocks /v1/analytics/stocks -> core.stock_snapshot (hourly, one row per day) ------
+// --- 3: stocks -> core.stock_snapshot (hourly, one row per day) ------------------------------
+// Two jobs and two kinds of warehouses: Ozon's (FBO, /v1/analytics/stocks) and the seller's own (FBS,
+// /v2/product/info/stocks-by-warehouse/fbs). The kind is a part of the key, so neither touches the
+// rows of the other, and the readers add up the last snapshot of each.
 
 const STOCK_SPEC: UpsertSpec = {
   table: 'core.stock_snapshot',
-  conflict: ['account_id', 'product_id', 'warehouse', 'snapshot_date'],
-  compare: ['available', 'in_way_from_client'],
-  update: ['available', 'in_way_from_client', 'snapshot_at', 'raw_id'],
+  conflict: ['account_id', 'product_id', 'warehouse', 'snapshot_date', 'seller_warehouse'],
+  compare: ['available', 'in_way_from_client', 'reserved'],
+  update: ['available', 'in_way_from_client', 'reserved', 'snapshot_at', 'raw_id'],
 };
 
-async function stocksJob(ctx: JobContext): Promise<void> {
+/** Skus the stock jobs ask about: all of the cabinet (goods may still lie under an old one), or the ones the collector asked about. */
+async function stockSkus(ctx: JobContext): Promise<string[]> {
   const refs = await ctx.sql<{ ref_value: string }[]>`
-    select ref_value from core.product_ref where account_id = ${ctx.accountId} and ref_type = 'ozon_sku' order by ref_value`;
-  const skus = refs.map((r) => r.ref_value);
+    select distinct ref_value from core.product_ref
+    where account_id = ${ctx.accountId} and ref_type in ('ozon_sku', 'ozon_sku_old') order by ref_value`;
+  const asked = ctx.params.skus ? new Set(ctx.params.skus) : null;
+  return refs.map((r) => r.ref_value).filter((s) => !asked || asked.has(s));
+}
+
+interface StockRow {
+  productId: number;
+  warehouse: string;
+  available: number;
+  fromClient: number | null;
+  reserved: number | null;
+}
+
+/** Writes one complete answer about `skus` for one kind of warehouses; what is not in it is gone. */
+async function writeStocks(ctx: JobContext, tx: Db, sellerWarehouse: boolean, skus: readonly string[], stocks: readonly StockRow[], rawId: number): Promise<void> {
+  const day = today(ctx);
+  const at = ctx.now().toISOString();
+  await write(
+    ctx,
+    tx,
+    STOCK_SPEC,
+    stocks.map((s) => ({
+      account_id: ctx.accountId,
+      product_id: s.productId,
+      warehouse: s.warehouse,
+      snapshot_date: day,
+      snapshot_at: at,
+      available: s.available,
+      in_way_to_client: null,
+      in_way_from_client: s.fromClient,
+      reserved: s.reserved,
+      raw_id: rawId,
+      seller_warehouse: sellerWarehouse,
+    })),
+  );
+  // A product that left a warehouse disappears from the answer: today's row goes to 0.
+  const gone = await tx`
+    update core.stock_snapshot s
+    set available = 0, in_way_from_client = s.in_way_from_client * 0, reserved = s.reserved * 0, snapshot_at = ${at}, raw_id = ${rawId}
+    where s.account_id = ${ctx.accountId} and s.snapshot_date = ${day} and s.seller_warehouse = ${sellerWarehouse}
+      and (s.available <> 0 or coalesce(s.in_way_from_client, 0) <> 0 or coalesce(s.reserved, 0) <> 0)
+      and not exists (
+        select 1 from unnest(${stocks.map((s) => s.productId)}::bigint[], ${stocks.map((s) => s.warehouse)}::text[]) as x(p, w)
+        where x.p = s.product_id and x.w = s.warehouse)`;
+  // One that left all of them since an earlier day has no row today, and its last snapshot would stay
+  // the stock for ever: the zero of today is written once.
+  const left = await tx`
+    insert into core.stock_snapshot
+      (account_id, product_id, warehouse, snapshot_date, snapshot_at, available, in_way_from_client, reserved, raw_id, seller_warehouse)
+    select s.account_id, s.product_id, s.warehouse, ${day}::date, ${at}::timestamptz, 0, s.in_way_from_client * 0, s.reserved * 0, ${rawId}::bigint, s.seller_warehouse
+    from (select distinct product_id from core.product_ref
+          where account_id = ${ctx.accountId} and ref_type = 'ozon_sku' and ref_value = any(${[...skus]}::text[])) p
+    join lateral (select max(m.snapshot_date) as d from core.stock_snapshot m
+                  where m.product_id = p.product_id and m.seller_warehouse = ${sellerWarehouse}) l on l.d < ${day}::date
+    join core.stock_snapshot s on s.product_id = p.product_id and s.seller_warehouse = ${sellerWarehouse} and s.snapshot_date = l.d
+    where s.available <> 0 or coalesce(s.in_way_from_client, 0) <> 0 or coalesce(s.reserved, 0) <> 0`;
+  ctx.counters.rowsUpserted += gone.count + left.count;
+}
+
+async function stocksJob(ctx: JobContext): Promise<void> {
+  const skus = await stockSkus(ctx);
   if (skus.length === 0) {
     ctx.outcome.status = 'skipped'; // no products yet: ozon.products runs first
     return;
@@ -183,50 +317,79 @@ async function stocksJob(ctx: JobContext): Promise<void> {
     const { data, res } = await post(ctx, S.ozonStocks, '/v1/analytics/stocks', { skus: batch });
     pages.push({ res, items: data?.items ?? [] });
   }
-  const now = ctx.now();
-  const day = mskDate(now);
   await inTx(ctx, async (tx) => {
     let rawId = 0;
     for (const p of pages) rawId = await storeRaw(ctx, tx, p.res);
     const all = pages.flatMap((p) => p.items);
     const products = await productsBySku(tx, ctx.accountId, all.map((i) => i.sku));
-    const agg = new Map<string, Row>();
+    const agg = new Map<string, StockRow>();
     for (const i of all) {
-      const pid = products.get(i.sku);
-      if (pid === undefined) continue;
+      const productId = products.get(i.sku);
+      if (productId === undefined) continue;
       const warehouse = i.warehouse_name ?? i.cluster_name ?? 'Ozon';
-      const k = `${pid}\u0001${warehouse}`;
-      const cur = agg.get(k);
-      if (cur) {
-        cur.available = Number(cur.available) + (i.available_stock_count ?? 0);
-        cur.in_way_from_client = Number(cur.in_way_from_client) + (i.return_from_customer_stock_count ?? 0);
-      } else {
-        agg.set(k, {
-          account_id: ctx.accountId,
-          product_id: pid,
-          warehouse,
-          snapshot_date: day,
-          snapshot_at: now.toISOString(),
-          available: i.available_stock_count ?? 0,
-          in_way_to_client: null,
-          in_way_from_client: i.return_from_customer_stock_count ?? 0,
-          reserved: null,
-          raw_id: rawId,
-        });
-      }
+      const k = `${productId}\u0001${warehouse}`;
+      const cur = agg.get(k) ?? { productId, warehouse, available: 0, fromClient: 0, reserved: null };
+      cur.available += i.available_stock_count ?? 0;
+      cur.fromClient = (cur.fromClient ?? 0) + (i.return_from_customer_stock_count ?? 0);
+      agg.set(k, cur);
     }
-    const rows = [...agg.values()];
-    await write(ctx, tx, STOCK_SPEC, rows);
-    // A product that left a warehouse disappears from the answer: today's row goes to 0.
-    const gone = await tx`
-      update core.stock_snapshot s
-      set available = 0, in_way_from_client = 0, snapshot_at = ${now.toISOString()}, raw_id = ${rawId}
-      where s.account_id = ${ctx.accountId} and s.snapshot_date = ${day}
-        and (s.available <> 0 or coalesce(s.in_way_from_client, 0) <> 0)
-        and not exists (
-          select 1 from unnest(${rows.map((r) => Number(r.product_id))}::bigint[], ${rows.map((r) => String(r.warehouse))}::text[]) as x(p, w)
-          where x.p = s.product_id and x.w = s.warehouse)`;
-    ctx.counters.rowsUpserted += gone.count;
+    await writeStocks(ctx, tx, false, skus, [...agg.values()], rawId);
+  });
+}
+
+/** Skus and rows of one request; Ozon allows 1000 of each (ozon-seller.md 3). */
+const FBS_SKUS = 500;
+const FBS_LIMIT = 1000;
+
+/**
+ * The seller's own warehouses. Every page of every chunk first: a missing one would read as «not in
+ * stock», so a set that did not come to its end writes nothing (partial).
+ */
+async function stocksFbsJob(ctx: JobContext): Promise<void> {
+  const skus = await stockSkus(ctx);
+  if (skus.length === 0) {
+    ctx.outcome.status = 'skipped';
+    return;
+  }
+  const pages: { res: HttpResponse; products: z.output<typeof S.ozonStocksFbs>['products'] }[] = [];
+  for (const sku of chunks(skus, FBS_SKUS)) {
+    let cursor: string | null = '';
+    for (let page = 0; cursor !== null; page++) {
+      const { data, res } = await post(ctx, S.ozonStocksFbs, '/v2/product/info/stocks-by-warehouse/fbs', { sku, cursor, limit: FBS_LIMIT });
+      if (!data || page >= OZON_MAX_PAGES) markIncomplete(ctx);
+      else {
+        pages.push({ res, products: data.products });
+        cursor = nextToken(ctx, data.has_next ?? data.products.length >= FBS_LIMIT, data.cursor ?? '', cursor);
+      }
+      if (ctx.outcome.status === 'partial') return;
+    }
+  }
+  await inTx(ctx, async (tx) => {
+    let rawId = 0;
+    for (const p of pages) rawId = await storeRaw(ctx, tx, p.res);
+    const all = pages.flatMap((p) => p.products);
+    const products = await productsBySku(tx, ctx.accountId, all.map((i) => i.sku));
+    // The seller sets one stock per product and warehouse. A product with two skus may be answered
+    // twice with it: the greater number, not the sum (ASSUMED).
+    const byId = new Map<string, StockRow & { present: number }>();
+    for (const i of all) {
+      const productId = products.get(i.sku);
+      if (productId === undefined) continue;
+      const present = ozInt(i.present) ?? 0;
+      const reserved = ozInt(i.reserved) ?? 0;
+      const warehouse = i.warehouse_name || (i.warehouse_id ? `Склад ${i.warehouse_id}` : 'Склад продавца');
+      const k = `${productId}\u0001${i.warehouse_id ?? warehouse}`;
+      const cur = byId.get(k);
+      if (!cur || cur.present < present) byId.set(k, { productId, warehouse, available: Math.max(present - reserved, 0), fromClient: null, reserved, present });
+    }
+    // Two warehouses of one name are one line.
+    const agg = new Map<string, StockRow>();
+    for (const { present: _present, ...r } of byId.values()) {
+      const k = `${r.productId}\u0001${r.warehouse}`;
+      const cur = agg.get(k);
+      agg.set(k, cur ? { ...cur, available: cur.available + r.available, reserved: (cur.reserved ?? 0) + (r.reserved ?? 0) } : r);
+    }
+    await writeStocks(ctx, tx, true, skus, [...agg.values()], rawId);
   });
 }
 
@@ -237,9 +400,25 @@ const FUNNEL_SPEC: UpsertSpec = {
   conflict: ['account_id', 'product_id', 'stat_date'],
   compare: ['views', 'add_to_cart', 'orders', 'orders_amount', 'buyouts', 'buyouts_amount'],
 };
-/** Order of the metrics in the request = order of the values in each answer row. */
+/** Metrics asked from /v1/analytics/data, in the order of the request. */
 export const ANALYTICS_METRICS = ['hits_view', 'hits_tocart', 'ordered_units', 'revenue'] as const;
-const ANALYTICS_LIMIT = 1000;
+export type AnalyticsMetric = (typeof ANALYTICS_METRICS)[number];
+/** The only metrics Ozon gives without Premium Plus (ozon-seller.md 2). */
+const BASIC_METRICS: ReadonlySet<AnalyticsMetric> = new Set(['ordered_units', 'revenue']);
+export const ANALYTICS_LIMIT = 1000;
+
+/**
+ * Names of the values of an answer row with `count` values. The answer carries no metric names
+ * (metrics[] are numbers in the order of the request). Without Premium Plus Ozon drops the paid
+ * metrics and returns the basic ones, still in the request order: two values per row, which a
+ * positional parse would store as views and add_to_cart. A row of any other length cannot be
+ * labelled: null, never a guess.
+ */
+export function analyticsMetricNames(count: number): readonly AnalyticsMetric[] | null {
+  if (count === ANALYTICS_METRICS.length) return ANALYTICS_METRICS;
+  const basic = ANALYTICS_METRICS.filter((m) => BASIC_METRICS.has(m));
+  return count === basic.length ? basic : null;
+}
 
 async function analyticsJob(ctx: JobContext): Promise<void> {
   const { from, to } = windowOf(ctx);
@@ -263,6 +442,24 @@ async function analyticsJob(ctx: JobContext): Promise<void> {
   }
   {
     const rowsIn = pages.flatMap((pg) => pg.rows);
+    // Every row labelled before anything is written. A row of an unknown shape is never guessed:
+    // it is skipped and the run ends partial (one odd row does not stop the other rows).
+    const named = rowsIn.flatMap((r) => {
+      const names = analyticsMetricNames(r.metrics.length);
+      if (names === null) return [];
+      const value = (m: AnalyticsMetric): number | null | undefined => {
+        const i = names.indexOf(m);
+        return i < 0 ? undefined : r.metrics[i];
+      };
+      return [{ r, value, count: names.length }];
+    });
+    const odd = rowsIn.length - named.length;
+    if (odd > 0) {
+      log('ozon.analytics.unlabelled', { job: 'ozon.analytics', rows: odd });
+      markIncomplete(ctx);
+    }
+    const short = named.filter((x) => x.count < ANALYTICS_METRICS.length).length;
+    if (short > 0) log('ozon.analytics.basic_metrics', { job: 'ozon.analytics', rows: short, metrics: [...BASIC_METRICS] });
     await inTx(ctx, async (tx) => {
       let rawId = 0;
       for (const pg of pages) rawId = await storeRaw(ctx, tx, pg.res);
@@ -272,12 +469,16 @@ async function analyticsJob(ctx: JobContext): Promise<void> {
       const agg = new Map<string, { pid: number; day: string; v: (number | null)[]; cents: bigint | null }>();
       const add = (a: number | null, b: number | null | undefined): number | null =>
         b === null || b === undefined ? a : (a ?? 0) + Math.round(b);
-      for (const r of rowsIn) {
+      for (const { r, value } of named) {
         const sku = r.dimensions[0]?.id;
         const day = r.dimensions[1]?.id?.slice(0, 10);
         const pid = sku ? products.get(sku) : undefined;
         if (pid === undefined || !day) continue; // unknown sku: picked up after ozon.products
-        const [views, cart, units, revenue] = r.metrics;
+        // A metric that did not come back stays null (no subscription), never another one's value.
+        const views = value('hits_view');
+        const cart = value('hits_tocart');
+        const units = value('ordered_units');
+        const revenue = value('revenue');
         const k = `${pid}\u0001${day}`;
         const cur = agg.get(k) ?? { pid, day, v: [null, null, null], cents: null };
         cur.v = [add(cur.v[0] ?? null, views), add(cur.v[1] ?? null, cart), add(cur.v[2] ?? null, units)];
@@ -342,10 +543,18 @@ const PROMO = /продвижени|реклам|promotion|advert/i;
  */
 export const OZON_AD_TYPE_IDS: ReadonlyMap<string, 'promo' | 'cpo' | 'perf_dup'> = new Map();
 
+// Names are matched in Russian and in the Ozon service codes
+// (MarketplaceServiceItemDirectFlowLogistic, …DelivToCustomer, …ReturnFlowLogistic, …Dropoff…,
+// …Fulfillment: names of the Ozon finance services, ASSUMED to be what /types may return). The
+// reverse rule goes first: «…ReturnAfterDelivToCustomer» is a return, not a delivery. Packing an
+// order is its handling like «сборка»; Placements is «размещение» on a warehouse.
 const RULES: [RegExp, string][] = [
-  [/обратн\S* (логистик|магистрал|доставк)|возврат\S* (логистик|доставк)|reverse/i, 'reverse_logistics'],
-  [/логистик|доставк|магистрал|последн\S* мил|last.?mile|обработк|сборк|drop.?off|выдач|pick.?up/i, 'logistics'],
-  [/хранени|размещени|storage/i, 'storage'],
+  [
+    /обратн\S* (логистик|магистрал|доставк)|возврат\S* (логистик|доставк)|обработк\S* (возврат|невыкуп)|reverse|return.?flow|return.?(after|not).?deliv|return.?part.?goods|redistribution.?returns/i,
+    'reverse_logistics',
+  ],
+  [/логистик|доставк|магистрал|последн\S* мил|last.?mile|обработк|сборк|упаковк|packing.?fee|package.?cost|drop.?off|выдач|pick.?up|logistic|deliv(?!ered)|flow.?trans|fulfil/i, 'logistics'],
+  [/хранени|размещени|placements?\b|storage/i, 'storage'],
   [/приёмк|приемк|acceptance/i, 'acceptance'],
   [/штраф|неустойк|penalt/i, 'penalty'],
   [/эквайринг|acquiring/i, 'acquiring'],
@@ -377,6 +586,8 @@ export function classifyAccrual(accruedCategory: string | null, typeName: string
 /** One ledger line of an accrual; components with the same key are summed. */
 export interface AccrualLine {
   key: string;
+  /** Accrual type id of a typed component (null: sale, commission, the unexplained rest). */
+  typeId: string | null;
   category: string;
   sourceType: string;
   sku: string | null;
@@ -387,12 +598,29 @@ export interface AccrualLine {
 
 const abs = (c: bigint): bigint => (c < 0n ? -c : c);
 
+/** Source type of the mark-up Ozon takes back: part of the sale's money, never a sale of its own. */
+const OZON_MARKUP = 'commission.markup';
+
+/**
+ * Goods sold above the seller price (abroad): Ozon takes its own mark-up back inside
+ * commission.commission = sale_commission - (sale_amount - seller_price). Returns that take-back
+ * (against the sale), or 0 when the amounts are not exactly this shape.
+ */
+function markupTakeBack(sale: bigint | null, seller: bigint | null, com: bigint, full: bigint | null): bigint {
+  if (sale === null || seller === null || full === null || abs(sale) <= abs(seller)) return 0n;
+  const takeBack = (sale < 0n ? -abs(seller) : abs(seller)) - sale;
+  return full - com === takeBack ? takeBack : 0n;
+}
+
 /**
  * Money components of one accrual (ozon-seller.md 4.1) -> ledger lines.
- * - Every amount must be RUB where a currency is given (ozRub), otherwise bad_response.
+ * - Every amount must be RUB where a currency is given (ozRub), otherwise bad_response. Not
+ *   commission.commission and seller_price: they only explain the rest, in another currency nothing.
  * - POSTING: per product commission.sale_amount (sale, sign as sent) and sale_commission (sign
- *   normalised against the sale: a charge on a sale, a refund on a reversed sale);
- *   delivery.services[] by type. ITEM: item_fees per sku and type. NON_ITEM: one typed fee.
+ *   normalised against the sale: a charge on a sale, a refund on a reversed sale; when null, the
+ *   full commission.commission, sign as sent), the mark-up taken back (markupTakeBack) and its
+ *   delivery.services[] by type. The documentation has the services in posting.delivery: read only
+ *   when no product has its own, so the same money is never taken twice. ITEM: item_fees per sku and type. NON_ITEM: one typed fee.
  *   CONTAINER_FEES: typed fees, with a sku where given.
  * - total_amount is the money of the accrual: what the components do not explain becomes an
  *   'other' line 'unmapped:<category>', so the ledger (payout) always equals Ozon's total even
@@ -410,7 +638,7 @@ export function accrualLines(a: S.OzonAccrual, day: string, typeName: (id: strin
   const orderKey = (sku: string | null): string | null =>
     (cat === 'POSTING' || cat === 'ITEM') && unit ? (sku ? `${unit}:${sku}` : unit) : null;
   const out = new Map<string, AccrualLine>();
-  const add = (kind: string, label: string, cls: OzonLineClass, sku: string | null, qty: number | null, cents: bigint): void => {
+  const add = (kind: string, label: string, cls: OzonLineClass, sku: string | null, qty: number | null, cents: bigint, typeId: string | null = null): void => {
     if (cents === 0n) return;
     const key = `oza:${day}:${a.accrual_id}:${kind}:${label}:${sku ?? ''}`;
     const cur = out.get(key);
@@ -419,10 +647,10 @@ export function accrualLines(a: S.OzonAccrual, day: string, typeName: (id: strin
       cur.quantity = cur.quantity === null || qty === null ? (cur.quantity ?? qty) : cur.quantity + qty;
       return;
     }
-    out.set(key, { key, category: cls.category, sourceType: cls.sourceType, sku, orderKey: orderKey(sku), quantity: qty, cents });
+    out.set(key, { key, typeId, category: cls.category, sourceType: cls.sourceType, sku, orderKey: orderKey(sku), quantity: qty, cents });
   };
   const typed = (kind: string, typeId: string, accrued: S.OzMoneyValue | null | undefined, sku: string | null, qty: number | null): void => {
-    add(kind, typeId, classifyAccrual(a.accrued_category ?? null, typeName(typeId), typeId), sku, qty, ozRub(accrued) ?? 0n);
+    add(kind, typeId, classifyAccrual(a.accrued_category ?? null, typeName(typeId), typeId), sku, qty, ozRub(accrued) ?? 0n, typeId);
   };
 
   for (const p of products) {
@@ -431,14 +659,23 @@ export function accrualLines(a: S.OzonAccrual, day: string, typeName: (id: strin
     const sale = ozRub(p.commission?.sale_amount);
     if (sale !== null) add('sale', 'sale_amount', { category: 'sale', sourceType: 'commission.sale_amount' }, sku, qty, sale);
     const com = ozRub(p.commission?.sale_commission);
+    const full = ozBuyerRub(p.commission?.commission);
     if (com !== null) {
       // Against the sale: a charge on a sale, a refund on a reversed sale. Without a sale amount
       // (a commission refund on its own) the sign of the accrual's total decides.
       const sign = sale !== null ? (sale < 0n ? 1n : -1n) : total >= 0n ? 1n : -1n;
-      add('commission', 'sale_commission', { category: 'commission', sourceType: 'commission.sale_commission' }, sku, qty, sign * abs(com));
+      const charge = sign * abs(com);
+      add('commission', 'sale_commission', { category: 'commission', sourceType: 'commission.sale_commission' }, sku, qty, charge);
+      // No quantity: the units are on the sale line.
+      const markup = markupTakeBack(sale, ozBuyerRub(p.commission?.seller_price), charge, full);
+      add('sale', 'markup', { category: 'sale', sourceType: OZON_MARKUP }, sku, null, markup);
+    } else if (full !== null) {
+      add('commission', 'commission', { category: 'commission', sourceType: 'commission.commission' }, sku, qty, full);
     }
   }
-  for (const s of a.posting?.delivery?.services ?? []) typed('delivery', s.type_id, s.accrued, s.sku ?? onlySku, null);
+  const ofProducts = products.flatMap((p) => (p.delivery?.services ?? []).map((s) => ({ ...s, sku: p.sku ?? null })));
+  const services = ofProducts.length > 0 ? ofProducts : (a.posting?.delivery?.services ?? []).map((s) => ({ ...s, sku: s.sku ?? onlySku }));
+  for (const s of services) typed('delivery', s.type_id, s.accrued, s.sku, null);
   for (const f of a.item_fees?.fees ?? []) for (const fee of f.fees ?? []) typed('item', fee.type_id, fee.accrued, f.sku ?? null, f.quantity ?? null);
   if (a.non_item_fee) typed('non_item', a.non_item_fee.type_id, a.non_item_fee.accrued, null, null);
   for (const c of a.container_fees?.fees ?? []) {
@@ -467,6 +704,7 @@ async function financeJob(ctx: JobContext): Promise<void> {
   const types = new Map((typesData?.accrual_types ?? []).map((t) => [t.id, t.name]));
   const typeName = (id: string): string => types.get(id) ?? `type ${id}`;
 
+  const unmapped: Unmapped = new Map();
   for (const day of eachDay(from, to)) {
     // All pages of a day first (last_id lives 15 minutes), then the whole day is
     // reconciled in one transaction. A day that could not be read to the end writes nothing.
@@ -490,7 +728,38 @@ async function financeJob(ctx: JobContext): Promise<void> {
       markIncomplete(ctx);
       continue;
     }
-    await writeAccrualDay(ctx, day, pages, typeName);
+    await writeAccrualDay(ctx, day, pages, typeName, unmapped);
+  }
+  logUnmapped(unmapped);
+}
+
+/** 'other' lines of a run by type (or by the unexplained rest of a category): sum and count. */
+type Unmapped = Map<string, { typeId: string | null; name: string; lines: number; cents: bigint }>;
+
+function noteUnmapped(unmapped: Unmapped, line: AccrualLine): void {
+  if (line.category !== 'other') return;
+  const k = `${line.typeId ?? ''}\u0001${line.sourceType}`;
+  const cur = unmapped.get(k) ?? { typeId: line.typeId, name: line.sourceType, lines: 0, cents: 0n };
+  cur.lines += 1;
+  cur.cents += line.cents;
+  unmapped.set(k, cur);
+}
+
+/**
+ * One log line per accrual type that went to 'other' (an unknown name, a type id missing from
+ * /types, or 'unmapped:<category>' – money the components did not explain): what to add to RULES
+ * or to the parser, seen in the worker log, never silently «Прочее».
+ */
+function logUnmapped(unmapped: Unmapped): void {
+  for (const u of unmapped.values()) {
+    log('ozon.finance.unmapped', {
+      job: 'ozon.finance',
+      ...(u.typeId === null ? {} : { type_id: u.typeId }),
+      type_name: u.name.slice(0, 120),
+      category: 'other',
+      rows: u.lines,
+      amount: fromCents(u.cents),
+    });
   }
 }
 
@@ -499,7 +768,7 @@ async function financeJob(ctx: JobContext): Promise<void> {
  * keys, lines and accrual sales of the day that are no longer in the answer (or became 0) are
  * set to 0 – the worker role may not delete in core (0007). A repeat changes nothing.
  */
-async function writeAccrualDay(ctx: JobContext, day: string, pages: AccrualPage[], typeName: (id: string) => string): Promise<void> {
+async function writeAccrualDay(ctx: JobContext, day: string, pages: AccrualPage[], typeName: (id: string) => string, unmapped: Unmapped): Promise<void> {
   await inTx(ctx, async (tx) => {
     // An accrual met twice (e.g. on two pages) is one accrual: the last copy wins, nothing is
     // summed across copies. Lines of one accrual are already summed by accrualLines.
@@ -516,6 +785,7 @@ async function writeAccrualDay(ctx: JobContext, day: string, pages: AccrualPage[
     const lines: Row[] = [];
     const sales: Row[] = [];
     for (const { line, rawId } of all) {
+      noteUnmapped(unmapped, line);
       const productId = line.sku ? (products.get(line.sku) ?? null) : null;
       lines.push({
         account_id: ctx.accountId,
@@ -533,7 +803,8 @@ async function writeAccrualDay(ctx: JobContext, day: string, pages: AccrualPage[
       });
       // Buyouts of Ozon come from sale accruals (architecture 1.1): a positive sale line of an
       // order. A negative one is a reversal – returns come from /v1/returns/list.
-      if (line.category === 'sale' && line.orderKey && line.cents > 0n) {
+      // The mark-up given back on a reversal is positive and not a sale either.
+      if (line.category === 'sale' && line.sourceType !== OZON_MARKUP && line.orderKey && line.cents > 0n) {
         sales.push({
           account_id: ctx.accountId,
           marketplace: 'ozon',
@@ -551,6 +822,9 @@ async function writeAccrualDay(ctx: JobContext, day: string, pages: AccrualPage[
     }
     await write(ctx, tx, FINANCE_SPEC, lines);
     await write(ctx, tx, SALE_SPEC, sales);
+    // The day was read to the end: its ledger is known, a day without accruals is 0 (0026).
+    // Not today: the accruals of the current date are still being added (ozon-seller.md 4.1).
+    if (day < today(ctx)) await markFinanceDays(tx, ctx.accountId, [day]);
     const keys = lines.map((l) => String(l.line_key));
     const saleKeys = sales.map((s) => String(s.event_key));
     const goneLines = await tx`
@@ -686,7 +960,7 @@ const REPORT_FILE_ROUTE: Readonly<Route> = Object.freeze({ method: 'GET', host: 
 const PRODUCT_SPEC: UpsertSpec = {
   table: 'core.product',
   conflict: ['account_id', 'external_id'],
-  compare: ['offer_id', 'title', 'is_archived'],
+  compare: ['offer_id', 'title', 'is_archived', 'image_url'],
   extraSet: ['updated_at = now()'],
 };
 const PRODUCT_LIMIT = 1000;
@@ -699,6 +973,7 @@ function skusOf(p: S.OzonProductInfo): string[] {
 }
 
 async function productsJob(ctx: JobContext): Promise<void> {
+  const listed: string[] = [];
   let lastId = '';
   for (let page = 0; ; page++) {
     if (page >= OZON_MAX_PAGES) {
@@ -717,6 +992,7 @@ async function productsJob(ctx: JobContext): Promise<void> {
       });
       break;
     }
+    listed.push(...ids);
     const { data: info, res: infoRes } = await post(ctx, S.ozonProductInfo, '/v3/product/info/list', { product_id: ids });
     const items = info?.items ?? [];
     await inTx(ctx, async (tx) => {
@@ -732,6 +1008,7 @@ async function productsJob(ctx: JobContext): Promise<void> {
           external_id: p.id,
           offer_id: p.offer_id ?? null,
           title: p.name ?? null,
+          image_url: ozonPhoto(p.primary_image, p.images),
           is_archived: p.is_archived === true || p.is_autoarchived === true,
           raw_id: rawId,
         })),
@@ -741,14 +1018,16 @@ async function productsJob(ctx: JobContext): Promise<void> {
         where account_id = ${ctx.accountId} and external_id = any(${items.map((p) => p.id)}::text[])`;
       const byId = new Map(got.map((r) => [r.external_id, Number(r.id)]));
       const refs: { type: string; value: string; productId: number }[] = [];
+      const skus: { sku: string; productId: number }[] = [];
       for (const p of items) {
         const pid = byId.get(p.id);
         if (pid === undefined) continue;
         refs.push({ type: 'ozon_product_id', value: p.id, productId: pid });
         if (p.offer_id) refs.push({ type: 'ozon_offer_id', value: p.offer_id, productId: pid });
-        for (const sku of skusOf(p)) refs.push({ type: 'ozon_sku', value: sku, productId: pid });
+        for (const sku of skusOf(p)) skus.push({ sku, productId: pid });
       }
       await addRefs(tx, ctx.accountId, refs);
+      await setCardSkus(ctx, tx, skus);
       // Default link to the seller's item by seller article (= WB vendorCode); a manual link stays.
       const linked = await tx`
         update core.product p set item_id = i.id
@@ -763,6 +1042,11 @@ async function productsJob(ctx: JobContext): Promise<void> {
     if (go === null) break;
     lastId = go;
   }
+  await inTx(ctx, async (tx) => {
+    // A list that was not read to the end, or an empty one, does not say who left it.
+    if (ctx.outcome.status === undefined && listed.length > 0) await setListed(ctx, tx, listed);
+    await linkSkus(ctx, tx, 'ozon.products');
+  });
 }
 
 const PRICE_SPEC: UpsertSpec = {
@@ -820,7 +1104,7 @@ async function pricesJob(ctx: JobContext): Promise<void> {
 
 // --- 6: returns -> core.sale_event 'return' --------------------------------------------------
 
-const RETURNS_LIMIT = 500;
+export const RETURNS_LIMIT = 500;
 
 async function returnsJob(ctx: JobContext): Promise<void> {
   const { from, to } = windowOf(ctx);
@@ -851,7 +1135,8 @@ async function returnsJob(ctx: JobContext): Promise<void> {
         const at = r.logistic?.return_date ?? r.visual?.change_moment;
         if (!at) continue;
         const qty = r.product?.quantity ?? 1;
-        const price = ozCents(r.product?.price?.price);
+        const p = r.product?.price;
+        const price = ozBuyerRub(p ? { amount: p.price, currency_code: p.currency_code } : null);
         const sku = r.product?.sku ?? null;
         rows.push({
           account_id: ctx.accountId,
@@ -986,6 +1271,7 @@ export const OZON_JOBS: JobDef[] = [
   { name: 'ozon.postings_fbo', source: 'ozon', defaultDays: { hourly: 3, nightly: 30, manual: 3 }, run: (c) => postingsJob(c, 'FBO') },
   { name: 'ozon.postings_fbs', source: 'ozon', defaultDays: { hourly: 3, nightly: 30, manual: 3 }, run: (c) => postingsJob(c, 'FBS') },
   { name: 'ozon.stocks', source: 'ozon', run: stocksJob },
+  { name: 'ozon.stocks_fbs', source: 'ozon', run: stocksFbsJob },
   // Yesterday back to 7 days ago (ozon-seller.md 2); depth without Premium may be 3 months.
   { name: 'ozon.analytics', source: 'ozon', defaultDays: { nightly: 8, manual: 8 }, minDate: (t) => addDays(t, -92), run: analyticsJob },
   { name: 'ozon.finance', source: 'ozon', defaultDays: { nightly: 14, manual: 14 }, run: financeJob },

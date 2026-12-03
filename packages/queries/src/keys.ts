@@ -95,10 +95,16 @@ export async function issueApiKey(db: Db, input: IssueKeyInput): Promise<IssuedK
   return { id: r.id, key, prefix: keyPrefix(key), expiresAt: r.expires_at };
 }
 
-/** Revokes a key at once (mpdash_app); revocation is final (trigger of 0004). */
-export async function revokeApiKey(db: Db, id: string): Promise<boolean> {
+/**
+ * Revokes a key at once; revocation is final (trigger of 0004). manualOnly – the «Ключи API»
+ * screen: device keys are revoked there only by revokeConnection / RFC 7009, which journal it.
+ * The operator's key CLI (apps/api/src/cli.ts) may revoke any key.
+ */
+export async function revokeApiKey(db: Db, id: string, o: { manualOnly?: boolean } = {}): Promise<boolean> {
+  const manualOnly = o.manualOnly === true;
   const rows = await db<{ id: string }[]>`
-    update app.api_key set revoked_at = now() where id = ${id}::uuid and revoked_at is null returning id`;
+    update app.api_key set revoked_at = now()
+    where id = ${id}::uuid and (not ${manualOnly} or kind = 'manual') and revoked_at is null returning id`;
   return rows.length > 0;
 }
 
@@ -114,12 +120,14 @@ export interface ApiKeyInfo {
   status: 'active' | 'expired' | 'revoked';
 }
 
-export async function listApiKeys(db: Db): Promise<ApiKeyInfo[]> {
+/** Keys, newest first; manualOnly – only the keys of «Ключи API» (not device keys). */
+export async function listApiKeys(db: Db, o: { manualOnly?: boolean } = {}): Promise<ApiKeyInfo[]> {
+  const manualOnly = o.manualOnly === true;
   const rows = await db<
     { id: string; name: string; prefix: string; created_by: string; created_at: Date; expires_at: Date; last_used_at: Date | null; revoked_at: Date | null; expired: boolean }[]
   >`
     select id, name, prefix, created_by, created_at, expires_at, last_used_at, revoked_at, expires_at <= now() as expired
-    from app.api_key order by created_at desc`;
+    from app.api_key where (not ${manualOnly} or kind = 'manual') order by created_at desc`;
   return rows.map((r) => ({
     id: r.id,
     name: r.name,

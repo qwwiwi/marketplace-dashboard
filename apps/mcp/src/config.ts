@@ -40,8 +40,9 @@ const Env = z.object({
   MPDASH_DB_NAME: z.string().default('postgres'),
   MPDASH_DB_USER: z.string().default('mpdash_mcp'),
   MPDASH_DB_PASSWORD_FILE: z.string().optional(),
-  // At most the connection limit of mpdash_mcp (5, migration 0018); also the size of the request gate.
-  MPDASH_DB_POOL: z.coerce.number().int().min(1).max(5).default(4),
+  // mpdash_mcp may hold 5 connections (migration 0018): this pool (also the size of the request
+  // gate) plus the journal's own one (Journal.open).
+  MPDASH_DB_POOL: z.coerce.number().int().min(1).max(4).default(4),
   MPDASH_MCP_SOCKET: z.string().optional(),
   MPDASH_MCP_HOST: z.string().default('127.0.0.1'),
   MPDASH_MCP_PORT: z.coerce.number().int().min(1).max(65535).default(18201),

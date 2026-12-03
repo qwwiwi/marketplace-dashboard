@@ -1,11 +1,13 @@
 // Page speed: independent queries of one screen must run at the same time, the
-// freshness query is shared, and the indexes of migration 0020 exist. A screen that awaits its
+// freshness query is shared, and the indexes of migration 0029 exist. A screen that awaits its
 // queries one after another pays the sum of their latencies on the real (remote) database.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 
 import {
   CampaignInput,
   CampaignPath,
+  connect,
+  dataFreshAt,
   type Db,
   getCampaign,
   getDaily,
@@ -51,25 +53,31 @@ function probe(inner: Db): Probe {
   let inflight = 0;
   let max = 0;
   let count = 0;
-  const track = <T>(q: PromiseLike<T>): PromiseLike<T> => ({
-    then(onOk, onErr) {
-      inflight += 1;
-      count += 1;
-      max = Math.max(max, inflight);
-      return Promise.resolve(q)
-        .finally(() => {
-          inflight -= 1;
-        })
-        .then(onOk, onErr);
-    },
-  });
+  // Still a postgres.js query for everybody else: a fragment inside another query is recognised
+  // by its class and is never awaited, so it is not counted.
+  const track = <T extends object>(q: T): T =>
+    new Proxy(q, {
+      get(target, prop) {
+        if (prop !== 'then') return Reflect.get(target, prop, target);
+        return (onOk?: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) => {
+          inflight += 1;
+          count += 1;
+          max = Math.max(max, inflight);
+          return Promise.resolve(target as PromiseLike<unknown>)
+            .finally(() => {
+              inflight -= 1;
+            })
+            .then(onOk, onErr);
+        };
+      },
+    });
   const wrapped = new Proxy(inner, {
     apply(target, thisArg, args: unknown[]) {
-      return track(Reflect.apply(target, thisArg, args) as PromiseLike<unknown>);
+      return track(Reflect.apply(target, thisArg, args) as object);
     },
     get(target, prop, receiver) {
       if (prop === 'unsafe') {
-        return (...args: unknown[]) => track((target.unsafe as (...a: unknown[]) => PromiseLike<unknown>)(...args));
+        return (...args: unknown[]) => track((target.unsafe as (...a: unknown[]) => object)(...args));
       }
       return Reflect.get(target, prop, receiver);
     },
@@ -175,13 +183,58 @@ describe('freshness', () => {
   });
 });
 
-describe('migration 0020: indexes for the screens', () => {
-  it('has the indexes of the sync status, ad stats and live orders', async () => {
+describe('migration 0029: indexes for the screens', () => {
+  const INDEXES = ['ad_stat_daily_direct_date_idx', 'order_line_live_idx', 'sync_run_ok_idx'];
+
+  it('has the indexes of the sync status, ad stats and live orders, all valid', async () => {
     if (db.skip) return;
-    const rows = await db.admin<{ indexname: string }[]>`
-      select indexname from pg_indexes
-      where indexname in ('sync_run_ok_idx', 'ad_stat_daily_direct_date_idx', 'order_line_live_idx')`;
-    expect(rows.map((r) => r.indexname).sort()).toEqual(['ad_stat_daily_direct_date_idx', 'order_line_live_idx', 'sync_run_ok_idx']);
+    const rows = await db.admin<{ name: string; valid: boolean }[]>`
+      select c.relname as name, i.indisvalid as valid from pg_index i join pg_class c on c.oid = i.indexrelid
+      where c.relname in ${db.admin(INDEXES)} order by c.relname`;
+    expect(rows.map((r) => ({ ...r }))).toEqual(INDEXES.map((name) => ({ name, valid: true })));
+  });
+
+  // The definitions must fit the queries as they are now (a partial or covering index that a
+  // query has outgrown only slows the writes): history of a size where a scan costs, the real
+  // functions, and Postgres's own counters of index use.
+  it('the planner uses each of them for the query it was made for', async () => {
+    if (db.skip) return;
+    await db.admin.unsafe(`
+      insert into core.order_line (account_id, marketplace, order_key, product_id, ordered_at, quantity, price_seller, status)
+      select 1, 'wb', 'perf' || n, case when n % 10 > 0 then 1 end, timestamptz '2026-11-27 09:00Z' - n * interval '10 minutes', 1, 100, 'ordered'
+      from generate_series(1, 60000) n;
+      insert into core.ad_stat_daily (account_id, campaign_id, stat_date, product_key, conversion_type, spend)
+      select 1, 'perf' || c, date '2026-11-26' - d, '', t, 1
+      from generate_series(1, 40) c, generate_series(0, 700) d, unnest(array['direct', 'associated']) t;
+      insert into ops.sync_run (source, job, mode, started_at, finished_at, status)
+      select 'wb', 'wb.orders', 'hourly', timestamptz '2026-11-27 08:00Z' - n * interval '1 hour',
+             timestamptz '2026-11-27 08:01Z' - n * interval '1 hour', case when n % 4 = 0 then 'ok' else 'skipped' end
+      from generate_series(1, 40000) n;`);
+    for (const t of ['core.order_line', 'core.ad_stat_daily', 'ops.sync_run']) await db.admin.unsafe(`vacuum analyze ${t}`);
+    const scans = async (): Promise<Map<string, number>> => {
+      const rows = await db.admin<{ name: string; n: string }[]>`
+        select indexrelname as name, idx_scan as n from pg_stat_user_indexes where indexrelname in ${db.admin(INDEXES)}`;
+      return new Map(rows.map((r) => [r.name, Number(r.n)]));
+    };
+    // A backend reports its counters when its session ends at the latest: one pool per question.
+    const used = async (run: (sql: Db) => Promise<unknown>): Promise<string[]> => {
+      const before = await scans();
+      const pg = inject('pg');
+      const sql = connect({ host: pg.host, port: pg.port, database: 'postgres', user: 'mpdash_app', password: pg.appPassword, max: 1 });
+      await run(sql);
+      await sql.end();
+      let after = await scans();
+      for (let i = 0; i < 30 && INDEXES.every((x) => after.get(x) === before.get(x)); i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        after = await scans();
+      }
+      return INDEXES.filter((i) => (after.get(i) ?? 0) > (before.get(i) ?? 0));
+    };
+    const noFresh = { now: NOW, freshAt: async () => null };
+    const today = SummaryInput.parse({ ...period, period: 'today' });
+    expect(await used((sql) => getSummary(sql, today, noFresh))).toContain('order_line_live_idx');
+    expect(await used((sql) => listCampaigns(sql, CampaignsInput.parse(period), noFresh))).toContain('ad_stat_daily_direct_date_idx');
+    expect(await used((sql) => dataFreshAt(sql))).toContain('sync_run_ok_idx');
   });
 });
 

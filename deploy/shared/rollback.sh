@@ -5,6 +5,8 @@
 #      is exactly backup + that line. The running config must equal the Caddyfile first; it
 #      is saved, then validate (as caddy), `systemctl reload caddy`, sites checked before /
 #      after; on a failed reload the files are put back;
+#      The import line stays while another file (another instance, another site) is under it; its
+#      record stays too, so a later run takes the line out;
 #   2. containers and networks recorded in /srv/mpdash/state/docker-owned (still labelled as
 #      project mpdash) – `compose down` only when no unrecorded `mpdash` resource exists;
 #   2b. host isolation (mpdash-fw.sh remove), after the containers are gone: the MPDASH-FW chains and
@@ -16,6 +18,8 @@
 #
 # Usage: sudo deploy/shared/rollback.sh [--keep-caddy]
 set -euo pipefail
+# The caller's stdin may be the rest of a block of commands (ssh HOST bash -s): nothing here may read it.
+exec </dev/null
 
 # shellcheck source=deploy/shared/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -33,23 +37,30 @@ done
 [ "$(id -u)" = "0" ] || die "run as root"
 [ -d "$MPDASH_STATE_DIR" ] || die "$MPDASH_STATE_DIR missing – nothing recorded, nothing to roll back"
 take_lock
+if [ "$keep_caddy" -eq 0 ] && [ -f "$MPDASH_STATE_DIR/caddy-pending" ]; then
+  die "caddy-add.sh was interrupted and Caddy is half changed – first run $MPDASH_SHARED_DIR/caddy-add.sh again (it finishes or undoes that run), then rollback.sh. Nothing changed"
+fi
+adopt_pending
 rc=0
 
 # --- 1. Caddy -------------------------------------------------------------------------------
 remove_caddy() {
   local installed="$MPDASH_STATE_DIR/caddy-installed" import_rec="$MPDASH_STATE_DIR/caddy-import"
-  local files=() h p urls=() u before live saved_dir bak_sha new_sha marker backup="" expected="" restore_from=""
+  local recs import_in_use="" files=() h p urls=() u before live saved_dir bak_sha new_sha marker backup="" expected="" restore_from=""
   if [ -f "$installed" ]; then
+    recs="$(cat "$installed")"
     while read -r h p; do
       [ "$h" = dir ] && continue
       [ -e "$p" ] || continue
-      if [ -L "$p" ] || [ "$(sha256_file "$p")" != "$h" ]; then
+      if [ -L "$p" ] || ! grep -qxF "$(sha256_file "$p") $p" <<<"$recs"; then
         log "Caddy: $p changed since our install (sha256) – Caddy left as is, check by hand"
         rc=1; return 0
       fi
-      files+=("$p")
-    done <"$installed"
+      # caddy-add.sh may have recorded two versions of one file.
+      case " ${files[*]-} " in *" $p "*) ;; *) files+=("$p") ;; esac
+    done <<<"$recs"
   fi
+  # A line of another stack is not ours to take out; only the note about it goes, with our files.
   if [ -f "$import_rec" ]; then
     read -r bak_sha new_sha backup marker <"$import_rec"
     if [ "$marker" != import-added-by-us ] || [ ! -f "$backup" ] || [ "$(sha256_file "$backup")" != "$bak_sha" ]; then
@@ -60,7 +71,11 @@ remove_caddy() {
     # Fixed name (overwritten by every run), so early returns below leave no stray temp files.
     expected="$MPDASH_STATE_DIR/Caddyfile.mpdash-expected"
     caddyfile_with_import "$backup" "$expected"
-    if cmp -s "$MPDASH_CADDYFILE" "$expected" && [ "$(sha256_file "$expected")" = "$new_sha" ]; then
+    import_in_use="$(other_caddy_site)"
+    if [ -n "$import_in_use" ]; then
+      log "Caddy: the import line stays in $MPDASH_CADDYFILE, $import_in_use needs it (run rollback.sh again after it is gone)"
+      rm -f "$expected"
+    elif cmp -s "$MPDASH_CADDYFILE" "$expected" && [ "$(sha256_file "$expected")" = "$new_sha" ]; then
       restore_from="$backup"
     elif cmp -s "$MPDASH_CADDYFILE" "$backup"; then
       log "Caddy: the import line is not in $MPDASH_CADDYFILE (never written or already removed) – Caddyfile not touched"
@@ -71,7 +86,8 @@ remove_caddy() {
     fi
   fi
   if [ "${#files[@]}" -eq 0 ] && [ -z "$restore_from" ]; then
-    rm -f "$installed" "$import_rec" "$expected"
+    rm -f "$installed" "$expected" "$MPDASH_STATE_DIR/caddy-import-foreign"
+    [ -n "$import_in_use" ] || rm -f "$import_rec"
     log "Caddy: nothing of mpdash in place"
     return 0
   fi
@@ -115,7 +131,8 @@ remove_caddy() {
   local diff_out
   if diff_out="$(compare_status "$before")"; then
     # The records go only now: until the recheck passed they name what is ours.
-    rm -f "$installed" "$import_rec" "$expected"
+    rm -f "$installed" "$expected" "$MPDASH_STATE_DIR/caddy-import-foreign"
+    [ -n "$import_in_use" ] || rm -f "$import_rec"
     log "Caddy: existing sites unchanged"
   else
     log "Caddy: existing sites CHANGED after the reload – state records kept; check by hand (restore: POST /load of $live):"
@@ -123,7 +140,7 @@ remove_caddy() {
     rc=1
   fi
 }
-if [ "$keep_caddy" -eq 0 ]; then remove_caddy; else log "Caddy: kept (--keep-caddy)"; fi
+if [ "$keep_caddy" -eq 0 ]; then take_caddy_lock; remove_caddy; else log "Caddy: kept (--keep-caddy)"; fi
 
 # --- 2. containers and networks of project mpdash, only the recorded ones ------------------------
 foreign="$(foreign_resources)"
@@ -160,8 +177,9 @@ fi
 
 # --- 3. watchdog cron file --------------------------------------------------------------------
 if [ -f "$MPDASH_CRON_FILE" ]; then
-  if [ -f "$MPDASH_STATE_DIR/cron-installed" ] && [ "$(sha256_file "$MPDASH_CRON_FILE")" = "$(cat "$MPDASH_STATE_DIR/cron-installed")" ]; then
+  if file_ours "$MPDASH_CRON_FILE" "$MPDASH_STATE_DIR/cron-installed"; then
     rm -f "$MPDASH_CRON_FILE" "$MPDASH_STATE_DIR/cron-installed"
+    drop_temps "$MPDASH_CRON_FILE"
     log "watchdog cron file removed"
   else
     log "$MPDASH_CRON_FILE is not the file up.sh wrote – left alone"

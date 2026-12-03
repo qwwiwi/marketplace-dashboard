@@ -4,6 +4,7 @@ import { redirect } from 'next/navigation';
 import { brand } from '@mpdash/queries/brand';
 import { verifyLoginToken } from '@mpdash/queries/login-link';
 
+import { LogoMark } from '@/components/logo.tsx';
 import { telegramLoginConfig } from '@/lib/env.ts';
 import { getViewer } from '@/lib/session.ts';
 import { LINK_TEXT, type TgLoginFailure } from '@/lib/tg-login.ts';
@@ -46,7 +47,7 @@ export default async function LinkLoginPage({ searchParams }: { searchParams: Pr
     <main className="auth-wrap">
       <div className="auth-card">
         <div className="auth-logo">
-          <img src="/brand/icon-112.png" width={56} height={56} alt="" />
+          <LogoMark size={56} />
           <div>
             <b>{brand.name}</b>
             <span className="muted small">{brand.description}</span>

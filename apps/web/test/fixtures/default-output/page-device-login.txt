@@ -1,0 +1,14 @@
+{
+ "title": "Подключить устройство"
+}
+[href="/brand/icon-112.png"]
+[alt=""]
+<brand name>
+Вход CLI и AI-агентов
+Войдите, чтобы подключить устройство
+Устройство или AI-агент просит доступ к аналитике. Сначала войдите в кабинет.
+[action="javascript:throw new Error(&#x27;React form unexpectedly submitted.&#x27;)"]
+[value="/device"]
+Почта
+Пароль
+Войти

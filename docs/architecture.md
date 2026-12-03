@@ -35,7 +35,7 @@
 |---|---|---|
 | Заказы | `statistics-api /api/v1/supplier/orders` (90 дней, курсор `lastChangeDate`); лента заказов `/api/analytics/v1/order-feed` (31 день, реальное время) | `/v3/posting/fbo/list`, `/v4/posting/fbs/list` (старые версии отключены 31.08.2026) |
 | Продажи (выкупы) и возвраты | `statistics-api /api/v1/supplier/sales` (90 дней); возвраты-перемещения `/api/analytics/v1/item-returns` | начисления `/v1/finance/accrual/by-day`; `/v1/returns/list` |
-| Остатки | `/api/analytics/v1/stocks-report/wb-warehouses` (текущие, обновление 30 мин) | `/v1/analytics/stocks` (реальное время с 17.08.2026), `/v4/product/info/stocks` |
+| Остатки | `/api/analytics/v1/stocks-report/wb-warehouses` (текущие, обновление 30 мин) | `/v1/analytics/stocks` (реальное время с 17.08.2026), свои склады – `/v2/product/info/stocks-by-warehouse/fbs` |
 | Финансы | `finance-api /api/finance/v1/sales-reports/detailed` (с 29.01.2024, `rrdId`, до 204) | `/v1/finance/accrual/by-day`, `/postings`, `/types` (`/v3/finance/transaction/list` отключён 08.09.2026); отчёты о реализации – новые методы `/v1/report/finance/realization/*` |
 | Реклама | `advert-api`: `/adv/v1/promotion/count`, `/api/advert/v3/adverts`, `/api/advert/v4/fullstats` (31 день), `/adv/v1/upd` | Performance API: кампании `/api/client/campaign`, статистика – асинхронные отчёты `/api/client/statistics` |
 | Воронка | `/api/analytics/v3/sales-funnel/products/history` (**только последние 7 дней**) | `/v1/analytics/data` (метрики по `sku` и `day`) |
@@ -130,6 +130,7 @@ create table core.product (            -- WB nmID / Ozon product_id
   category      text,
   item_id       bigint,                 -- -> app.item (cross-marketplace grouping)
   is_archived   boolean not null default false,
+  listed        boolean not null default true,  -- Ozon: in the last complete product list, 0034
   updated_at    timestamptz not null default now(),
   raw_id        bigint,
   unique (account_id, external_id)
@@ -138,7 +139,7 @@ create table core.product (            -- WB nmID / Ozon product_id
 create table core.product_ref (        -- any identifier met in other APIs -> product
   account_id  smallint not null,
   ref_type    text not null check (ref_type in
-              ('wb_nm','wb_chrt','wb_barcode','ozon_product_id','ozon_sku','ozon_offer_id')),
+              ('wb_nm','wb_chrt','wb_barcode','ozon_product_id','ozon_sku','ozon_sku_old','ozon_offer_id')),  -- ozon_sku_old: 0034
   ref_value   text not null,
   product_id  bigint not null references core.product(id),
   primary key (account_id, ref_type, ref_value)
@@ -149,6 +150,7 @@ create table core.order_line (         -- one ordered unit / position
   account_id      smallint not null,
   marketplace     core.marketplace not null,
   order_key       text not null,        -- WB srid / Ozon posting_number||':'||sku
+  offer_id        text,                 -- Ozon: the article the posting names, 0034
   product_id      bigint references core.product(id),
   ordered_at      timestamptz not null,
   scheme          text,                 -- FBW/FBS/DBS (WB), FBO/FBS/rFBS (Ozon)
@@ -156,7 +158,9 @@ create table core.order_line (         -- one ordered unit / position
   region          text,
   quantity        integer not null,
   price_full      numeric(14,2),        -- before seller discount (WB totalPrice)
-  price_buyer     numeric(14,2),        -- buyer price (WB finishedPrice / Ozon price)
+  price_seller    numeric(14,2),        -- seller price, line total (WB sellerPrice of the order feed / Ozon financial_data price × qty), 0022
+  price_with_disc numeric(14,2),        -- WB priceWithDisc: seller price when the feed has none, 0022
+  price_buyer     numeric(14,2),        -- buyer price, line total (WB finishedPrice / Ozon customer_price × qty)
   status          text not null,        -- ordered|cancelled|delivered|returned
   cancelled_at    timestamptz,
   source_updated  timestamptz,          -- WB lastChangeDate / Ozon status change
@@ -191,7 +195,8 @@ create table core.stock_snapshot (     -- hourly overwrite, one row per day kept
   in_way_from_client integer,
   reserved           integer,
   raw_id             bigint,
-  primary key (account_id, product_id, warehouse, snapshot_date)
+  seller_warehouse   boolean not null default false,  -- 0032: the seller's own warehouse (Ozon FBS)
+  primary key (account_id, product_id, warehouse, snapshot_date, seller_warehouse)
 );
 
 create table core.finance_line (       -- unified ledger: one line = one money component
@@ -299,7 +304,9 @@ create table app.item_cost (           -- cost price history: not available from
 
 create table app.allowed_user (        -- who may use web, REST keys and MCP consent
   email   text primary key,
-  role    text not null check (role in ('owner','seller'))
+  role    text not null check (role in ('owner','seller')),
+  auth_user_id uuid unique,             -- GoTrue user, needed for MCP, Telegram login and device login
+  telegram_id  bigint unique            -- login by Telegram
 );
 
 create table app.api_key (             -- REST API keys, only hashes stored
@@ -311,9 +318,14 @@ create table app.api_key (             -- REST API keys, only hashes stored
   created_at    timestamptz not null default now(),
   expires_at    timestamptz not null,  -- max 90 days
   last_used_at  timestamptz,
-  revoked_at    timestamptz
+  revoked_at    timestamptz,
+  kind          text not null,         -- manual: screen «Ключи API» (REST only); device: login by link and code (REST and MCP), 0025
+  scope         text not null,         -- 'read'
+  owner_user_id uuid                   -- GoTrue user who allowed the device
 );
 ```
+
+- Вход устройств и журнал (`0025`): `app.device_auth`, `app.device_attempt` – заявки и попытки ввода кода, `app.api_event` – запросы к REST и MCP с известным ключом или токеном, хранится 90 дней. Подробно – `docs/api/cli-login.md`.
 
 - `core.product.item_id` по умолчанию ставится по совпадению артикула продавца (`vendorCode` WB = `offer_id` Ozon), правится на экране «Товары».
 - Себестоимость API не отдают. Пока её нет – показываем «маржу до себестоимости».
@@ -326,18 +338,49 @@ create table app.api_key (             -- REST API keys, only hashes stored
 
 | Поле | Как считается |
 |---|---|
-| `orders_qty`, `orders_sum`, `cancels_qty` | `core.order_line` по `ordered_at` |
-| `buyouts_qty`, `buyouts_sum` | `core.sale_event` `sale` по `event_at` |
+| `orders_qty`, `orders_sum`, `cancels_qty` | `core.order_line` по `ordered_at`; `orders_sum` – по предельной цене: `coalesce(price_seller, price_with_disc)` |
+| `orders_sum_buyer` | Σ `price_buyer` (`null`, если хотя бы у одной строки нет), колонка `0022`; пишется, но не читается – у заказов одна база (ниже) |
+| `orders_unpriced_qty` | Σ `quantity` строк без `price_seller` и `price_with_disc`; больше 0 – `orders_sum` неполная; от 2% штук (`orders_unpriced_share` ≥ 0,02) `drr` = `null` (миграция `0022`) |
+| `buyouts_qty`, `buyouts_sum` | `core.sale_event` `sale` по `event_at`; сумма – по цене покупателя: WB `finishedPrice` отчёта о продажах, Ozon `commission.sale_amount` начислений (`customer_price` там нет) |
 | `returns_qty`, `returns_sum` | `core.sale_event` `return` |
+| `buyouts_unpriced_qty`, `returns_unpriced_qty` | Σ `quantity` продаж и возвратов без цены покупателя: `amount_buyer` = `null`, у WB также 0; больше 0 по продажам – `buyouts_sum` неполная; от 2% штук `drr_buyouts` и `margin_pct` = `null` (миграция `0024`) |
 | `views`, `add_to_cart` | `core.funnel_daily` |
 | `ad_spend`, `ad_orders`, `ad_orders_sum` | `core.ad_stat_daily`, `conversion_type = 'direct'` |
-| `drr` | `ad_spend / nullif(orders_sum, 0)` – ДРР от заказов; `drr_buyouts` – от выкупов |
+| `drr` | `ad_spend / nullif(orders_sum, 0)` – ДРР от заказов по предельной цене; `drr_buyouts` – от выкупов; `drr_buyer` (колонка `0022`) не читается |
 | `commission, logistics, storage, penalties, acquiring, other_fees` | `core.finance_line` по категориям |
 | `payout` | сумма `finance_line` без категории `advertising` – «к перечислению» |
 | `cogs` | `(buyouts_qty − returns_qty) × app.item_cost.unit_cost` на дату |
 | `margin` | `payout − ad_spend − cogs`; `margin_pct = margin / nullif(buyouts_sum, 0)` |
 
 `mart.account_day` – то же по кабинету плюс расходы без товара (хранение, реклама без разбивки). `mart.total_day` – сумма маркетплейсов. Сравнение с прошлым периодом – функция `mart.period_compare(from, to, marketplace)`, отдельно не храним: две строки `current` и `previous` (прошлый период той же длины, вплотную перед текущим), суммы из `mart.total_day` (`all`) или `mart.account_day` (`wb`, `ozon`), ДРР и маржа в процентах пересчитаны из сумм периода; `cogs` и `margin` – `null`, если хотя бы у одного дня периода или у одного кабинета в этот день нет себестоимости (для `all` – и в `mart.total_day`, и у каждого кабинета в `mart.account_day`) (частичная маржа не выдаётся за маржу периода); период до 366 дней (миграция `0010`).
+
+**Заказы по предельной цене.** Предельная цена – цена, которую ставит продавец: до СПП и скидок маркетплейса, до комиссии. Сумма заказов WB и Ozon считается по ней:
+- WB – `sellerPrice` из «Ленты заказов» (`wb.order_feed`, «цена продавца со скидкой продавца, без скидки WB Клуба»), если заказ там есть, иначе `priceWithDisc` из `supplier/orders`. `finishedPrice` и `totalPrice` в эту сумму не идут никогда.
+- Ozon – `financial_data.products[].price` («цена товара с учётом акций, кроме акций за счёт Ozon») × `products[].quantity` по всем созданным отправлениям FBO и FBS, отменённые входят, день по Москве. Цена принимается числом, строкой или `{amount, currency}`; не рубли – ошибка ответа. Если у отправления нет строки `financial_data`, берётся `products[].price`.
+- **Одна база у заказов.** Второй базы – по цене покупателя – у заказов нет: `orders_sum_buyer` и `drr_buyer` не читаются и не отдаются. Цена покупателя относится только к выкупам: WB – `finishedPrice` из отчёта о продажах (`core.sale_event.amount_buyer`; до обновления воркер писал туда цену продавца `priceWithDisc`, `0030` её убирает – ниже, «Старые выкупы WB»), Ozon – `commission.sale_amount` начислений.
+- ДРР = расход на рекламу за день / сумма заказов по предельной цене за тот же день × 100; за неделю, 30 и 90 дней – Σ расхода / Σ заказов. Одинаково для WB и Ozon.
+- **Неполная предельная база.** `orders_unpriced_qty` – штук в заказах без какой-либо предельной цены. `orders_sum` – сумма только известных строк, `orders_unpriced_share` – их доля в штуках окна. Пока доля меньше 0,02, `drr`, `avg_check` (по заказам с ценой), доли и изменения считаются и отдаются; от 0,02 – `null` («неполные данные»). Колонка `drr` витрин и `mart.period_compare` по-прежнему `null` при любой такой штуке: слой запросов считает ДРР из сумм по правилу `packages/queries/src/unpriced.ts`.
+- **Сумма, у которой нет ни одной цены, – `null`.** Если в окне есть заказы (выкупы, возвраты), но ни у одной штуки нет цены, `orders_sum` (`buyouts_sum`, `returns_sum`) – `null`, а не 0; счётчики штук остаются. Без штук – 0, хотя бы с одной ценой – сумма известной части. Правило одно, `knownAmount` / `knownAmountSql` в `packages/queries/src/unpriced.ts`, и применяется после сложения дней и кабинетов; в витринах у таких строк по-прежнему 0 и счётчик. Экраны показывают прочерк и «неполные данные», график – разрыв линии, тексты MCP – `unknown`.
+- **Флаг неполноты везде, где отдаются деньги заказов.** `/summary`, `/products`, `/products/{id}` (`metrics.orders_unpriced_qty`, `orders_unpriced_share`), `/ads/overview`, `/ads/campaigns` (`totals`), `/daily` (`incomplete`, `orders_unpriced_qty`, `orders_unpriced_share` у каждой точки) и те же инструменты MCP. Правило 2% – выше; мартовские строки, не пересчитанные после `0022`, считаются без цены целиком.
+- **Временный `finishedPrice` = 0.** WB может на время отдать 0: это неизвестная цена покупателя, а не 0 ₽. Воркер пишет `null` (`core.sale_event.amount_buyer`, `core.order_line.price_buyer`) и не затирает им известную цену. Витрины считают такие штуки в `buyouts_unpriced_qty` / `returns_unpriced_qty` (и ранее записанный 0 тоже). REST и MCP отдают оба счётчика (`/summary`, `/daily`, `/products`; у точки `/daily` – `buyouts_incomplete`, `buyouts_unpriced_qty`, `returns_unpriced_qty`), изменение неполной суммы к прошлому периоду – `null`. `mart.period_compare` не менялась: её `drr_buyouts` и `margin_pct` обнуляет слой запросов (`summary.ts`). `null` в счётчике – строка витрины не пересчитана после `0024` и не отмечена `0030`, читается как 0: база её сумм не менялась (Ozon или день без выкупов).
+- **Старые выкупы WB (`0030`).** Старый воркер записывал в `amount_buyer` цену продавца: выкуп, за который покупатель отдал 760 ₽, был в базе как 1000 ₽. Миграция ничего не восстанавливает и не угадывает: у всех выкупов и возвратов WB, записанных до неё, `amount_buyer` = `null` – «без цены» до повторной загрузки `wb.sales`. В строках WB `mart.product_day` и `mart.account_day` суммы – 0, счётчики равны количествам той же строки (даже если витрина отстала от `core`), `drr_buyouts` и `margin_pct` – `null`; `mart.total_day` за эти дни – сумма строк кабинетов. Строки Ozon не меняются. Отдельный файл, а не часть `0024`: `ALTER TABLE` закрывает чтение витрин до конца транзакции.
+- **Загруженный финансовый отчёт (`core.finance_day`, `0026`, `0028`).** День считается загруженным, только если новый воркер дочитал обход отчёта до конца. Историю `0028` не засевает: старая версия не записывала, дочитан ли отчёт, а статус `ok` у запуска был и при обрыве обхода. Все дни до обновления неизвестны – удержания, «к перечислению» и маржа в витринах `null` – до повторной загрузки отчётов (`docs/deploy-shared.md`, «После обновления через 0022», шаг 3). `/finance/breakdown` считает по строкам `core.finance_line` и этой проверки не делает: до повторной загрузки там может быть часть отчёта.
+- **Выкупы Ozon за дни без начислений неизвестны.** Выкупы Ozon берутся из начислений, поэтому день кабинета Ozon, которого нет в `core.finance_day`, – это неизвестные выкупы, а не 0. Правило применяется при чтении (`packages/queries/src/buyouts.ts`), в витринах у такого дня по-прежнему 0: миграции и пересчёта не нужно, но прямой SQL к `mart` видит 0. Есть в периоде хотя бы один такой день – `buyouts_qty`, `buyouts_sum`, `buyout_rate`, `drr_buyouts`, `cogs`, `margin`, `margin_pct` и их изменения – `null`, `buyouts_incomplete: true`; итог двух кабинетов тоже. Загруженный день без продаж – 0. Текущий день по Москве в `core.finance_day` не попадает: периоды до вчера он не трогает, а период с сегодняшним днём неполный – так же, как «к перечислению». Выкупы WB идут из отчёта о продажах и от `core.finance_day` не зависят. Возвраты Ozon загружаются отдельно (`/v1/returns/list`), это правило к ним не относится.
+- **ДРР кампании.** База – заказы по предельной цене. С кампанией заказ связывает только рекламный отчёт (в `core.order_line` кампании нет), а его деньги (`orders_amount`) – в другой цене. Поэтому `orders_sum` кампании = число заказов отчёта × предельная цена одной штуки товара (`mart.product_day`: средняя по заказам этого дня, если в этот день заказов с ценой нет – средняя за период запроса); это оценка. Заказы без товара или без известной цены – `orders_unpriced_qty` > 0: сумма неполная, ДРР `null`. Та же база – у кампаний в карточке товара (`/products/{id}`, `campaigns[].orders_sum`). Общий ДРР рекламы – по всем заказам кабинета из витрин, как в сводке.
+- **Повторные ответы.** Известная цена строки заказа не затирается `NULL` из более позднего ответа (`UpsertSpec.keep`: WB `sellerPrice`, `priceWithDisc`, `finishedPrice`, `totalPrice`; Ozon `price_seller`, `price_buyer`). У Ozon – только пока количество то же (`keepWhileSame: quantity`): сумма строки за 2 шт. не остаётся, если теперь 1 шт.; обе цены берутся из нового ответа, `null` тоже. **Известное ограничение:** у строки Ozon, записанной до `0022`, в `price_buyer` лежит цена продавца, и она остаётся там после повторной загрузки, если в ответе нет `customer_price`. REST, MCP и кабинет эту колонку не читают; от неё зависят только `orders_sum_buyer` и `drr_buyer`, которые тоже не отдаются. Замена Ozon `products[].price` (в ответе нет финансовой цены хотя бы у части строки) не затирает известную `price_seller` при том же количестве – только заполняет пустую (`UpsertSpec.keepStored`); финансовая цена из более позднего ответа сохранённую заменяет. Строки `financial_data` Ozon берутся каждая один раз: по позиции, если списки одной длины и ни SKU, ни количество не противоречат, иначе сначала по SKU и количеству, затем по SKU в порядке списка, с расходованием строк (количество есть только у FBS); товар, оставшийся без строки, берёт строку без `product_id` на своей позиции, если списки одной длины.
+- **Миграция `0022` – только DDL.** Колонки добавляются nullable без `default` – изменение только каталога, таблицы не переписываются; ни одного `UPDATE` истории, ничего не копируется между колонками. Смысл `NULL` на старых строках:
+  - `core.order_line.price_seller`, `price_with_disc` = `null` – строка «без предельной цены» (у WB до `0022` хранился только `finishedPrice` в `price_buyer`, у Ozon – `products[].price` там же). `mart.ts` при пересчёте считает её в `orders_unpriced_qty` по данным строки.
+  - `mart.*.orders_unpriced_qty` = `null` – строка витрины не пересчитана после `0022`, её `orders_sum` – старая база (`finishedPrice` WB). Читатели считают такую строку целиком без предельной цены: штук без цены = `orders_qty`, сумма и ДРР `null` (`mart.period_compare`, `martUnpriced` / `martOrdersSum` в `packages/queries/src/metrics.ts`). Пересчёт пишет настоящее значение.
+  - Миграция ставит `lock_timeout` 5 с; длинных операторов в ней нет. При чужой долгой транзакции она откатывается целиком (`55P03`), повторный запуск безопасен.
+
+**Повторный бэкфилл после `0022`.** Нужен установке, которая обновилась с версии до `0022`; новой – нет. Запускается сразу после обновления. Команды, порядок, сроки и проверка – `docs/deploy-shared.md`, «После обновления через 0022»; их выполняет на обновлённой базе `apps/worker/test/upgrade-data.test.ts`. Порядок: WB `wb.orders`, `wb.sales` (89 дней), `wb.order_feed` (30 дней); Ozon `ozon.postings_fbo`, `ozon.postings_fbs`; `wb.finance`, `ozon.finance` за всю историю; `mart.recompute` за всю историю. Пересчёт витрин за окна данных ждёт, пока окна выполнятся (`backfill.ts`). Дополнительная проверка после него:
+```
+select count(*) from mart.total_day where orders_unpriced_qty is null;   -- 0
+select count(*) from mart.total_day where buyouts_unpriced_qty is null;  -- 0
+select min(day), max(day), sum(orders_unpriced_qty), sum(buyouts_unpriced_qty) from mart.total_day
+where orders_unpriced_qty > 0 or buyouts_unpriced_qty > 0;               -- что осталось неполным
+```
+Строки WB старше ~89 дней API не отдаёт: заказы остаются «без предельной цены», выкупы и возвраты – «без цены покупателя», навсегда. Периоды с ними показываются с «неполные данные»: от 2% таких штук ДРР и маржа в процентах – `null`, суммы – только известные; меньше 2% – считаются по штукам с ценой. То же – с отправлениями Ozon, которых API уже не отдаёт. Цена продавца за цену покупателя не выдаётся.
 
 **Против двойного счёта рекламы.** Реклама может прийти дважды: в статистике кампаний и удержанием в финансах. Источник истины для `ad_spend` – статистика рекламы; удержания категории `advertising` в `payout` не входят. Для Ozon часть продвижения (например, оплата за заказ) может списываться только в начислениях – тогда она идёт в `ad_spend` из финансов. Точное правило для каждого кабинета фиксируем сверкой за закрытую неделю в M2 (критерий приёмки).
 
@@ -388,6 +431,8 @@ create table ops.backfill_task (
   window_to   date not null,
   status      text not null default 'pending',  -- pending|running|done|error
   attempts    smallint not null default 0,
+  rev         integer not null default 0,        -- how often the window was asked for again, 0034
+  retry_at    timestamptz,                       -- mart.recompute that failed: not before this time, 0034
   unique (source, job, window_from, window_to)
 );
 
@@ -417,7 +462,7 @@ from ops.sync_run order by source, job, started_at desc;
 
 | Когда | Задачи |
 |---|---|
-| Каждый час, :05 | WB: заказы, продажи (курсор), лента заказов (сегодня), остатки, кампании и статистика рекламы v4 (сегодня, вчера). Ozon: отправления FBO/FBS (3 дня), остатки, статистика рекламы (сегодня, вчера). Пересчёт витрин за 3 дня |
+| Каждый час, :05 | WB: заказы, продажи (курсор), лента заказов (сегодня), остатки, кампании и статистика рекламы v4 (сегодня, вчера). Ozon: отправления FBO/FBS (3 дня), остатки на складах Ozon и на своих, статистика рекламы (сегодня, вчера). Пересчёт витрин за 3 дня |
 | Каждые 2 часа | WB: воронка по дням (3 дня) |
 | Ночью, 03:30 МСК | WB: финансы daily за 14 дней, продажи −2 дня, воронка 7 дней, реклама 14 дней + `upd` 31 день, хранение 8 дней, возвраты, карточки, цены, отзывы. Ozon: отправления 30 дней, `analytics/data` (вчера и 7 дней назад), начисления 14 дней, товары, цены, возвраты, отзывы, отчёт рекламы по товарам 14 дней. Пересчёт витрин за 35 дней. Проверка сроков ключей. Чистка `raw`. Проверки качества (3.5) |
 | Понедельник, 05:00 | WB: финансы weekly за 5 недель (сверка) |
@@ -443,7 +488,7 @@ from ops.sync_run order by source, job, started_at desc;
 
 ### 3.5 Бэкфилл и сверка
 
-- `worker backfill` режет период на окна по ограничениям метода (WB финансы – 1 месяц, реклама – 31 день, Ozon – 1 месяц до сверки) и кладёт их в `ops.backfill_task`; выполняется в паузах между часовыми задачами с минимальным приоритетом; переживает перезапуск.
+- `worker backfill` режет период на окна по ограничениям метода (WB финансы – 1 месяц, реклама – 31 день, Ozon – 1 месяц до сверки) и кладёт их в `ops.backfill_task`; выполняется в паузах между часовыми задачами с минимальным приоритетом; переживает перезапуск. Туда же в одной транзакции с привязкой ставятся месяцы, в которых строки Ozon получили или сменили товар (`mart.recompute`): витрины старых дней идут следом без команды.
 - Глубина: WB заказы и продажи – 90 дней; WB финансы – с 29.01.2024; WB воронка по дням – 7 дней; Ozon – по результатам сверки M0.
 - Ночные проверки качества (результат – в `ops.sync_run` задачи `qa.*`): сумма `forPay` WB за закрытую неделю = `forPaySum` из списка отчётов; в витрине нет дней-дыр за последние 30 закрытых дней (дни раньше первого дня, который покрыл успешный пересчёт витрин, не считаются); остатки обновлены не позже 2 часов назад; ключи действуют больше 14 дней.
 
@@ -455,29 +500,37 @@ from ops.sync_run order by source, job, started_at desc;
 
 - Supabase Auth этого же стека, **почта + пароль**. Регистрация закрыта (`GOTRUE_DISABLE_SIGNUP=true`). Учётные записи (продавец и администратор) создаёт администратор через admin API GoTrue при запуске; пароль пользователь задаёт сам по ссылке-приглашению (если подключена почта) или получает разовый пароль от владельца.
 - Вход по одноразовой ссылке (magic link) – только с SMTP; у self-hosted GoTrue своей почты нет [вывод]. По умолчанию – пароль.
-- Сессия – `@supabase/ssr`, cookie `Secure; HttpOnly; SameSite=Lax`. Сервер проверяет пользователя (`auth.getClaims()` по JWKS), сверяет почту с `app.allowed_user`, затем читает базу ролью `mpdash_app`. Браузер к базе и к PostgREST не ходит; в браузере только публичный ключ.
+- Сессия – `@supabase/ssr`, cookie `Secure; HttpOnly; SameSite=Lax`. Сервер проверяет пользователя (`auth.getClaims()` по JWKS), сверяет почту с `app.allowed_user` и `sub` с учётной записью этой почты, затем читает базу ролью `mpdash_app`. Браузер к базе и к PostgREST не ходит; в браузере только публичный ключ.
 - Этот же вход – на шаге согласия OAuth для MCP (раздел 6): одна учётная запись на всё.
+- Вход через Telegram – мини-приложение и ссылка бота – только для строки `app.allowed_user` с привязанным `telegram_id` (`docs/web/README.md`).
+- CLI и ИИ-агенты – по ссылке и 6-значному коду (RFC 8628): `mpdash login` показывает код, пользователь вводит его на `/device` или в «Подключения и API», сверяет и нажимает «Разрешить»; устройство получает ключ `mpd_…` на чтение (`docs/api/cli-login.md`).
 
 ### 4.2 Периоды
 
-- **Сутки** – последние полные сутки по Москве (вчера); переключатель «сегодня» – неполный день с пометкой «данные на ЧЧ:ММ».
-- **Неделя** – 7 полных суток, заканчивая вчера. **30 дней** – 30 полных суток, заканчивая вчера. Плюс произвольный диапазон.
-- **Сравнение** – с предыдущим периодом той же длины: значение, разница и разница в %. Для «сегодня» – с тем же часом вчера (только заказы).
+- На каждом экране три периода: **Неделя** – 7 полных суток, заканчивая вчера; **30 дней** (по умолчанию) – 30 полных суток; **90 дней** – 90 полных суток. На «Товарах», «Рекламе» и в карточках есть ещё произвольный диапазон.
+- Старые ссылки `period=day` (вчера), `today` (неполный день, «данные на ЧЧ:ММ»), `month` (= 30 дней) открываются, но в выборе периода их нет. «Сводка» для такой ссылки (и для `custom`) добавляет к периодам четвёртую кнопку – «Вчера», «Сегодня» или даты; ссылка без `period`, но с `marketplace` – неделя, как в первой версии.
+- **Сравнение** – с предыдущим периодом той же длины: значение, разница и разница в %. Для неполного дня – с тем же часом вчера (только заказы). Если прошлый период начинается раньше данных, изменения нет, и экран называет дату, с которой есть история.
 - Фильтр: все / WB / Ozon. Вверху каждого экрана – время последней успешной синхронизации по источникам; предупреждение, если старше 3 часов.
 
 ### 4.3 Экраны
 
-**1. Сводка.** Плитки за период со сравнением: заказы шт и ₽, выкупы шт и ₽, возвраты, процент выкупа, к перечислению, расходы на рекламу, ДРР, маржа (или «до себестоимости»), средний чек. Разбивка WB / Ozon. График по дням: заказы ₽ и выкупы ₽; второй – реклама и ДРР. Топ-5 товаров по росту и по падению заказов. Данные: `mart.total_day`, `mart.account_day`, `mart.product_day`.
+**1. Сводка.** Пять показателей за период: заказы шт, выручка в заказах ₽ (по предельной цене, 2.6), выкупы ₽, реклама ₽, ДРР. Каждый – всего, WB и Ozon, с изменением к прошлому периоду (если он загружен целиком) и пояснением в «?». Графики по дням: выручка в заказах, заказы, расход на рекламу с ДРР; круговая – доля WB и Ozon. В подсказке дня – WB, Ozon, всего и прирост к вчера. Три раскладки: «Плитки», «Сетка», «WB vs Ozon»; график рисует ECharts, день выбирается пальцем. Неполные суммы названы: «неполные данные» и сколько штук без цены. Все числа считают одни и те же функции `apps/web/src/lib/summary-v3.ts` из рядов `getDaily`. Данные: `mart.total_day`, `mart.account_day`.
 
-**2. Товары.** Таблица по единому товару (`app.item`, раскрывается на карточки WB/Ozon): заказы шт/₽, выкупы шт/₽, % выкупа, реклама, ДРР, комиссии и логистика, к перечислению, себестоимость, маржа и маржа %, остаток, дней до нуля; сортировка, поиск по названию и артикулу, сравнение с прошлым периодом. Карточка товара: график по дням, воронка (просмотры → корзина → заказ → выкуп), кампании товара, остатки по складам, удержания по категориям, рейтинг и последние отзывы. Ввод: себестоимость с датой начала действия; связка карточек WB и Ozon.
+**2. Товары.** Таблица по единому товару (`app.item`, раскрывается на карточки WB/Ozon): заказы шт/₽, выкупы шт/₽, % выкупа, реклама, ДРР, комиссии и логистика, к перечислению, себестоимость, маржа и маржа %, остаток, дней до нуля; сортировка, поиск по названию и артикулу, фильтры (на телефоне – шторка), сравнение с прошлым периодом; список подгружается частями. Карточка товара: фото с CDN маркетплейса, артикулы с копированием и ссылка на страницу товара, график по дням, воронка (просмотры → корзина → заказ → выкуп), кампании товара, остатки по складам, удержания по категориям, рейтинг и последние отзывы. Финансового отчёта нет за все дни периода или за часть – плитка маржи так и пишет, вместо 0 ₽. Ввод: себестоимость с датой начала действия; связка карточек WB и Ozon.
 
-**3. Реклама.** Кампании WB и Ozon: название, тип, статус, расход, показы, клики, CTR, CPC, корзины, заказы и сумма заказов, ДРР кампании, сравнение. Карточка кампании: расход и заказы по дням, товары кампании. Итог: общий расход, общий ДРР, расход без привязки к товару.
+**3. Реклама.** Дашборд (`getAdsOverview`): расход, ДРР, показы, клики, CTR, CPC, CPM, корзины (только WB), заказы, CR и цены – по WB, Ozon и всего; графики по дням; рейтинги кампаний и товаров с долей расхода. Под ним кампании WB и Ozon: название, тип, статус, те же показатели, заказы и сумма заказов по предельной цене (оценка: заказы отчёта × цена товара, 2.6), ДРР кампании, сравнение. Карточка кампании: те же графики, товары кампании; день без статистики – пропуск, а не 0 ₽. Итог: общий расход, общий ДРР, расход без привязки к товару.
 
-**4. Остатки.** Товар, склад, доступно, в пути к покупателю, в пути от покупателя, средние заказы в день за 14 дней, на сколько дней хватит, отметки «мало» (меньше 14 дней) и «нет в наличии при спросе». Итог по маркетплейсам.
+**4. Остатки.** Товар, склад, доступно, в пути к покупателю, в пути от покупателя, средние заказы в день за 14 дней, на сколько дней хватит, отметки «мало» (меньше 14 дней) и «нет в наличии при спросе». Итог по маркетплейсам. Остатки на складах маркетплейса и на своих складах продавца (Ozon FBS) складываются; свой склад в списке помечен «свой склад».
 
 **5. Состояние.** Последние запуски синхронизации, ошибки, прогресс бэкфилла, результаты проверок качества, сроки действия ключей (WB – до 180 дней, Ozon Seller – каждые 3 месяца) с предупреждением за 14 дней, зарегистрированные OAuth-клиенты MCP (раздел 6.5).
 
 **6. Ключи API.** Создать ключ REST (имя, срок до 90 дней) – полное значение показывается один раз; список ключей с префиксом, датой последнего использования; отзыв. Ссылка на документацию REST (`/api/docs`, только после входа).
+
+**7. Подключения и API.** Поле «Код подключения» для входа CLI и агентов, готовый текст для своего агента, подключённые устройства с «Отключить», журнал запросов к REST и MCP с фильтром по устройству.
+
+**8. Настройки.** Профиль и привязка Telegram, кабинеты WB и Ozon с последней синхронизацией, входы в «Себестоимость», «Состояние», «Ключи API», «Подключения и API», тема (системная, светлая, тёмная), «Выйти».
+
+**Оболочка.** На компьютере – боковое меню; на телефоне и в Telegram – парящее нижнее: «Сводка», «Товары», «Реклама», «Остатки», «Настройки». Темы светлая и тёмная; пока экран грузится – заглушки той же формы. Название, логотип и цвета светлой темы – из `brand.json`; тёмная тема и цвета WB и Ozon одинаковы у всех установок.
 
 ## 5. REST API – https://mpdash.example.com/api/v1
 
@@ -491,7 +544,8 @@ from ops.sync_run order by source, job, started_at desc;
 ### 5.2 Авторизация
 
 - Заголовок `Authorization: Bearer mpd_<32 случайных байта base62>`. В базе – только `sha256` (`app.api_key`), сравнение за постоянное время, `last_used_at` обновляется не чаще раза в минуту.
-- Ключ создаёт пользователь из `app.allowed_user` на экране «Ключи API»; срок – до 90 дней; отзыв – мгновенный.
+- Ключ создаёт пользователь из `app.allowed_user` на экране «Ключи API» (`kind = manual`) или получает CLI после входа по коду (`kind = device`); срок – до 90 дней; отзыв – мгновенный. REST принимает оба вида, MCP – только `device`.
+- Запрос с известным ключом пишется в журнал `app.api_event`: ключ, шаблон маршрута, статус, задержка, адрес; строки запроса, тела и самого ключа там нет.
 - Лимит – 60 запросов в минуту на ключ, 10 неудачных попыток авторизации с IP в минуту → `429`.
 - CORS выключен (API для серверов и агентов, не для чужих сайтов; F11).
 
@@ -499,7 +553,7 @@ from ops.sync_run order by source, job, started_at desc;
 
 | Параметр | Значения | По умолчанию |
 |---|---|---|
-| `period` | `day` (вчера), `today`, `week` (7 дней), `month` (30 дней), `custom` | `week` |
+| `period` | `week` (7 дней), `30d` (30 дней), `90d` (90 дней), `custom`; прежние `day` (вчера), `today`, `month` (= `30d`) тоже принимаются | `week` (в кабинете – `30d`) |
 | `from`, `to` | `YYYY-MM-DD`, при `period=custom`, максимум 366 дней | – |
 | `compare` | `true` / `false` – добавить прошлый период той же длины | `true` |
 | `marketplace` | `all`, `wb`, `ozon` | `all` |
@@ -514,6 +568,7 @@ from ops.sync_run order by source, job, started_at desc;
 | `GET /api/v1/products` | таблица товаров за период; `q`, `sort`, `order` |
 | `GET /api/v1/products/{id}` | карточка товара: показатели, воронка, остатки, кампании |
 | `GET /api/v1/products/{id}/daily` | ряды по дням для товара |
+| `GET /api/v1/ads/overview` | дашборд рекламы: все метрики по WB, Ozon и всего, по дням, изменение, рейтинги кампаний и товаров; `top` |
 | `GET /api/v1/ads/campaigns` | кампании с показателями; `status` |
 | `GET /api/v1/ads/campaigns/{marketplace}/{campaign_id}` | кампания по дням и по товарам |
 | `GET /api/v1/stocks` | остатки по товарам и складам; `low_only`, `days_threshold` |
@@ -521,6 +576,7 @@ from ops.sync_run order by source, job, started_at desc;
 | `GET /api/v1/reviews` | отзывы; `product_id`, `rating_max` (текст помечен как недоверенный) |
 | `GET /api/v1/sync/status` | свежесть данных по источникам, ошибки, сроки ключей |
 | `GET /api/v1/metrics` | словарь метрик: название, формула, единица |
+| `GET /api/v1/whoami` | чей это ключ: имя, вид, область, владелец, срок |
 
 Ответы – JSON с `period {from, to}`, `compare_period`, `currency: "RUB"`, `data`, `generated_at`, `data_fresh_at`.
 
@@ -529,7 +585,7 @@ from ops.sync_run order by source, job, started_at desc;
 ### 6.1 Транспорт и инструменты
 
 - Streamable HTTP, один эндпоинт `/mcp`. Сервер – тот же процесс `api`, что и REST (Hono + `@modelcontextprotocol/sdk`), отдельный vhost.
-- Все инструменты – только чтение, аннотация `readOnlyHint: true`, имена snake_case, параметры периода – как в 5.3. Каждый инструмент возвращает `structuredContent` (JSON по Zod-схеме) и короткий текст-резюме.
+- Все инструменты – только чтение, аннотация `readOnlyHint: true`, имена snake_case, параметры периода – как в 5.3. Каждый инструмент возвращает `structuredContent` (JSON по Zod-схеме) и короткий текст-резюме. Если часть заказов или выкупов без цены, резюме говорит, скольких штук не хватает в сумме.
 
 | Инструмент | Что делает |
 |---|---|
@@ -537,6 +593,7 @@ from ops.sync_run order by source, job, started_at desc;
 | `get_daily_series` | ряды метрик по дням (всего или по товару) |
 | `list_products` | товары за период с сортировкой и поиском |
 | `get_product` | карточка товара: показатели, воронка, остатки, кампании |
+| `get_ads_overview` | дашборд рекламы: метрики, дни, изменение, рейтинги |
 | `list_ad_campaigns` | кампании с расходом, заказами, ДРР |
 | `get_ad_campaign` | кампания по дням и товарам |
 | `get_stocks` | остатки и «дней хватит», фильтр «мало» |
@@ -591,7 +648,8 @@ from ops.sync_run order by source, job, started_at desc;
 3. Клиент читает метаданные GoTrue, регистрируется по DCR, открывает браузер с PKCE.
 4. GoTrue → `/oauth/consent`: пользователь входит (тот же логин, что в веб) и подтверждает. **Если почты нет в `app.allowed_user` – только «Отказать».** Экран показывает имя клиента, его redirect URI и запрашиваемые права.
 5. Токен → MCP. MCP проверяет: подпись по JWKS, `iss = https://mpdash.example.com/auth/v1`, `aud = https://mpdash-mcp.example.com/mcp`, `exp`, наличие `client_id`, затем пользователя: `sub` или почта в `MPDASH_MCP_ALLOWED_USERS` и почта в `app.allowed_user`. Неверный токен – `401`, верный токен чужого пользователя – `403` (M3-2, `docs/mcp/README.md`).
-6. В базу MCP ходит своей ролью `mpdash_read`; токен пользователя никуда дальше не передаётся (требование спецификации).
+6. Второй способ входа – ключ устройства `mpd_…` (`mpdash login`, затем `mpdash mcp`): только `kind = device`, владелец ключа – в `app.allowed_user` и в `MPDASH_MCP_ALLOWED_USERS`, проверка в базе на каждый запрос.
+7. В базу MCP ходит своей ролью `mpdash_mcp`; токен пользователя никуда дальше не передаётся (требование спецификации).
 
 Риски DCR и меры: зарегистрироваться может кто угодно, но получить токен – только пользователи из `app.allowed_user` через экран согласия; лимит регистраций GoTrue; список клиентов на экране «Состояние» и ночной отчёт о новых клиентах; доступ отзывается удалением клиента. Опционально (M5) – фильтр перед `/auth/v1/oauth/clients/register`, пропускающий только redirect URI доменов `chatgpt.com`, `claude.ai` и `localhost`.
 

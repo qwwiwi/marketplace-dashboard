@@ -1,0 +1,13 @@
+{
+ "title": "Нет доступа"
+}
+[href="/brand/icon-112.png"]
+[alt=""]
+<brand name>
+Нет доступа
+Учётная запись
+stranger@test.invalid
+не входит в список пользователей кабинета. Доступ выдаёт владелец.
+Вход через Telegram: нажмите «Запросить доступ» в боте <brand name>.
+[action="javascript:throw new Error(&#x27;React form unexpectedly submitted.&#x27;)"]
+Выйти

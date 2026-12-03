@@ -117,6 +117,31 @@ describe('haptics map', () => {
   });
 });
 
+// A tap on the bottom menu.
+describe('the strong tap of the bottom menu', () => {
+  const tap = (o: FakeOptions) => {
+    const f = fake(o);
+    createHaptics(f.env)('heavy');
+    return f.log;
+  };
+
+  it.each(['ios', 'android'])('Mini App on %s: impactOccurred(heavy), no second vibration', (platform) => {
+    expect(tap({ telegram: { platform } })).toEqual(['tg:impact:heavy']);
+  });
+
+  it('in a browser: vibrate(20) wherever the Vibration API is', () => {
+    expect(tap({})).toEqual(['vibrate:20']);
+    expect(tap({ userAgent: DESKTOP })).toEqual(['vibrate:20']);
+    expect(tap({ telegram: { platform: 'unknown' } })).toEqual(['vibrate:20']);
+  });
+
+  it('is silent without the Vibration API and with reduced motion', () => {
+    expect(tap({ userAgent: IOS, vibrate: false })).toEqual([]);
+    expect(tap({ reducedMotion: true })).toEqual([]);
+    expect(tap({ reducedMotion: true, telegram: { platform: 'ios' } })).toEqual([]);
+  });
+});
+
 describe('throttle', () => {
   it('is at least 80 ms', () => {
     expect(MIN_GAP_MS).toBeGreaterThanOrEqual(80);
@@ -226,7 +251,8 @@ describe('clicks and results', () => {
     expect(clickHapticKind('light', false)).toBe('light');
     expect(clickHapticKind('warning', false)).toBe('warning');
     expect(clickHapticKind(null, false)).toBeNull();
-    expect(clickHapticKind('heavy', false)).toBeNull();
+    expect(clickHapticKind('heavy', false)).toBe('heavy');
+    expect(clickHapticKind('success', false)).toBeNull();
     expect(clickHapticKind('toString', false)).toBeNull();
   });
 

@@ -3,7 +3,7 @@
 # restart policy, no-new-privileges, cap_drop, read-only root fs, image pinning; nothing
 # privileged / host-wide; ports only on 127.0.0.1; db and auth only on the internal network;
 # totals ≤ 3 CPU and ≤ 5 GiB; every network has a fixed bridge name of lib.sh MPDASH_BRIDGES
-# (mpdash-fw.sh matches br-mpd+; a network with a generated br-<id> name would not be isolated).
+# (mpdash-fw.sh matches exactly these; a network with a generated br-<id> name would not be isolated).
 #
 # Usage: deploy/shared/tests/test-compose-static.sh [compose.yml]
 set -euo pipefail
@@ -11,6 +11,11 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 f="${1:-$here/../compose.yml}"
 [ -f "$f" ] || { echo "FAIL: $f missing"; exit 1; }
+# Ports and bridges are variables for a second install; the rules are checked on their defaults.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+sed -E 's/\$\{MPDASH_(PORT|BRIDGE)_[A-Z]+:-([^}]*)\}/\2/' "$f" >"$tmp/compose.yml"
+f="$tmp/compose.yml"
 
 awk '
 function fail(msg) { print "FAIL - " msg; bad = 1 }
@@ -68,7 +73,7 @@ pairs="$(awk '/^networks:$/ {n = 1; next} /^[^ #]/ {n = 0}
   n && /^      com\.docker\.network\.bridge\.name:/ {names[net] = $2}
   END {for (i = 1; i <= k; i++) print order[i], names[order[i]]}' "$f")"
 # shellcheck disable=SC2016  # expanded by the inner bash
-want="$(bash -c 'source "$1"; printf "%s\n" "${MPDASH_BRIDGES[@]}"' _ "$here/../lib.sh" | sort)"
+want="$(MPDASH_SRV_DIR="$tmp" MPDASH_SYSTEMD_DIR="$tmp" bash -c 'source "$1"; printf "%s\n" "${MPDASH_BRIDGES[@]}"' _ "$here/../lib.sh" | sort)"
 got="$(awk '{print $2}' <<<"$pairs" | sort)"
 if [ -n "$pairs" ] && [ "$got" = "$want" ] && [ -z "$(awk 'length($2) > 15' <<<"$pairs")" ]; then
   echo "ok   - networks with fixed bridge names: $(tr '\n' ' ' <<<"$pairs")"

@@ -303,6 +303,22 @@ describe.skipIf(inject('pg').skip)('transport, limits and journal', () => {
     expect(counted.calls()).toBe(5);
   });
 
+  it('the per-address windows key by addressBucket – every address of one IPv6 /64 is one client', async () => {
+    const counted = countingVerifier(s);
+    const { app } = testMcp(db, s, { verify: counted.verify, limits: { globalPerMin: 100, perIpPerMin: 3, failuresPerIpPerMin: 2 } });
+    const t = await s.sign(ownerClaims());
+    for (let i = 1; i <= 3; i += 1) expect((await post(app, t, { method: 'ping' }, { ip: `2001:db8:70:1::${i}` })).status).toBe(200);
+    expect((await post(app, t, { method: 'ping' }, { ip: '2001:db8:70:1:ffff:ffff:ffff:fffe' })).status).toBe(429);
+    // Another /64 is another client.
+    expect((await post(app, t, { method: 'ping' }, { ip: '2001:db8:70:2::1' })).status).toBe(200);
+    // Failed tokens: two from one /64, the third address of it is refused before verification.
+    expect((await post(app, 'bad.token.x', { method: 'ping' }, { ip: '2001:db8:71:1::1' })).status).toBe(401);
+    expect((await post(app, 'bad.token.y', { method: 'ping' }, { ip: '2001:db8:71:1::2' })).status).toBe(401);
+    const before = counted.calls();
+    expect((await post(app, 'bad.token.z', { method: 'ping' }, { ip: '2001:db8:71:1::3' })).status).toBe(429);
+    expect(counted.calls()).toBe(before);
+  });
+
   it('F2: bounded concurrency of token checks – a full verification queue -> 503 at once', async () => {
     let release = (): void => {};
     const hold = new Promise<void>((ok) => {
@@ -737,8 +753,9 @@ describe.skipIf(inject('pg').skip)('Custom Access Token Hook (migration 0017)', 
     expect(() => loadEnv({ ...urls, MPDASH_AUTH_JWKS_URL: 'http://auth:9999/x', MPDASH_MCP_ALLOWED_USERS: `${OWNER_ID}, owner@test.invalid` })).toThrow();
     expect(env.MPDASH_MCP_ALLOWED_ORIGINS).toEqual([]);
     expect(env.MPDASH_MCP_LOG_KEY_FILE).toBe('/run/secrets/mcp-log.key');
-    // The pool (= request gate) stays within the connection limit 5 of mpdash_mcp.
-    expect(() => loadEnv({ ...urls, MPDASH_AUTH_JWKS_URL: 'http://auth:9999/x', MPDASH_MCP_ALLOWED_USERS: OWNER_ID, MPDASH_DB_POOL: '6' })).toThrow();
+    // The pool (= request gate) plus the journal's own connection stay within the limit 5 of mpdash_mcp.
+    expect(() => loadEnv({ ...urls, MPDASH_AUTH_JWKS_URL: 'http://auth:9999/x', MPDASH_MCP_ALLOWED_USERS: OWNER_ID, MPDASH_DB_POOL: '5' })).toThrow();
+    expect(loadEnv({ ...urls, MPDASH_AUTH_JWKS_URL: 'http://auth:9999/x', MPDASH_MCP_ALLOWED_USERS: OWNER_ID, MPDASH_DB_POOL: '4' }).MPDASH_DB_POOL).toBe(4);
     // Journal key: a missing or short key file stops the start.
     const dir = mkdtempSync(join(tmpdir(), 'mcp-key-'));
     writeFileSync(join(dir, 'short'), 'x'.repeat(31));

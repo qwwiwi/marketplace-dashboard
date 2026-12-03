@@ -1,0 +1,25 @@
+{
+ "title": "Доступ для приложения"
+}
+[href="/brand/icon-112.png"]
+[alt=""]
+<brand name>
+Доступ к данным через MCP
+Разрешить доступ приложению?
+Приложение
+Client
+Адрес возврата
+https://client.invalid/cb
+Учётная запись
+stranger@test.invalid
+Приложение получит право:
+читать аналитику продаж WB и Ozon через MCP (только чтение)
+подтвердить, кто вы (идентификатор пользователя)
+(openid)
+видеть адрес почты вашей учётной записи
+(email)
+Учётная запись stranger@test.invalid не входит в список пользователей кабинета. Разрешить доступ нельзя – только отказать.
+[action="javascript:throw new Error(&#x27;React form unexpectedly submitted.&#x27;)"]
+[value="demo"]
+[value="deny"]
+Отказать

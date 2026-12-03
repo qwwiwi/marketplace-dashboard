@@ -14,6 +14,8 @@ export interface JobParams {
   period?: 'daily' | 'weekly';
   /** wb.cards: ignore the saved cursor and walk all cards. */
   full?: boolean;
+  /** Ozon stocks from a collector: the skus it asked about. No other product is read or zeroed. */
+  skus?: readonly string[];
 }
 
 export interface Counters {
@@ -26,7 +28,7 @@ export interface JobContext {
   wb: WbApi;
   ozon: OzonSellerApi;
   ozonPerf: OzonApi;
-  /** Cabinet of the job's marketplace: the WB account for wb.*, the Ozon account for ozon.* / ozon_perf.*. */
+  /** Cabinet of the job's marketplace: the WB account for wb.*, the Ozon account for ozon.* / ozon_perf.*; not for a job of no marketplace. */
   accountId: number;
   runId: number;
   mode: Mode;

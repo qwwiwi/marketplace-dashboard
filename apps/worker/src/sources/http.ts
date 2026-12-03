@@ -20,6 +20,7 @@
 import { ForbiddenPathError, WorkerError } from '../errors.ts';
 import { log } from '../log.ts';
 import { errorDetail } from './error-detail.ts';
+import { JsonArraySplitError, JsonArraySplitter } from './json-array-stream.ts';
 
 export type HttpMethod = 'GET' | 'POST';
 
@@ -235,7 +236,12 @@ export class HttpClient {
     return b;
   }
 
-  async request(req: HttpRequest): Promise<HttpResponse> {
+  /**
+   * One request. With a sink, a 200 answer must be a JSON array: it is parsed while it is read
+   * and handed to sink.onBatch in batches (awaited before more is read); json is then null.
+   * A body that breaks off after the first batch is not retried (those rows are written).
+   */
+  async request(req: HttpRequest, sink?: ArraySink): Promise<HttpResponse> {
     // F1: each field of req is read once, here, synchronously. A getter answering differently
     // on a second read or a mutation of req (or of its query/body objects) after this point –
     // e.g. while the token is awaited – cannot change what is sent: only these locals are used.
@@ -339,6 +345,11 @@ export class HttpClient {
         await discard(res);
         return { status: 204, json: null, route, request: stored };
       }
+      if (sink) {
+        const meta: HttpResponse = { status: res.status, json: null, route, request: stored };
+        await readArray(res, sink, meta, signal, timeoutMs);
+        return meta;
+      }
       // The request timeout also covers the body download: a big page (wb.finance detailed,
       // up to 100 000 rows) may get its headers in time and its body not. Body read failures are not bad answers.
       let text: string;
@@ -376,6 +387,76 @@ export class HttpClient {
       throw new WorkerError('cancelled');
     }
   }
+}
+
+/** Streaming consumer of a JSON array answer (WB statistics pages, up to 80 000 rows). */
+export interface ArraySink {
+  /** Elements per onBatch call. */
+  batchSize: number;
+  /** Called with the parsed elements of one batch; the body is not read further until it resolves. */
+  onBatch(items: unknown[], res: HttpResponse): Promise<void>;
+}
+
+/**
+ * Reads a JSON array body chunk by chunk; at most one batch of parsed elements plus one
+ * unfinished element is held at a time. Read errors map like in request(): TimeoutError ->
+ * timeout, anything else -> network; errors of onBatch pass through unchanged.
+ */
+async function readArray(res: Response, sink: ArraySink, meta: HttpResponse, signal: AbortSignal | undefined, timeoutMs: number): Promise<void> {
+  const size = Math.max(1, Math.floor(sink.batchSize));
+  const splitter = new JsonArraySplitter();
+  const decoder = new TextDecoder('utf-8');
+  let batch: unknown[] = [];
+  let bytes = 0;
+  const take = async (texts: string[]): Promise<void> => {
+    for (const t of texts) {
+      try {
+        batch.push(JSON.parse(t) as unknown);
+      } catch {
+        throw new WorkerError('bad_response', res.status, `json: not valid JSON in an array element (after ${bytes} bytes)`);
+      }
+      if (batch.length >= size) {
+        const out = batch;
+        batch = [];
+        await sink.onBatch(out, meta);
+      }
+    }
+  };
+  const split = (text: string): string[] => {
+    try {
+      return splitter.push(text);
+    } catch (e) {
+      const why = e instanceof JsonArraySplitError ? e.message : 'not valid JSON';
+      throw new WorkerError('bad_response', res.status, `json: ${why}, ${bytes} bytes`);
+    }
+  };
+  const body = res.body;
+  if (body) {
+    const reader = body.getReader();
+    for (;;) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (e) {
+        if (signal?.aborted) throw new WorkerError('cancelled');
+        if (e instanceof Error && e.name === 'TimeoutError') {
+          throw new WorkerError('timeout', res.status, `body: request timeout (${timeoutMs} ms) while reading the answer`);
+        }
+        throw new WorkerError('network', res.status, 'body: connection closed while reading the answer');
+      }
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      await take(split(decoder.decode(chunk.value, { stream: true })));
+    }
+  }
+  await take(split(decoder.decode()));
+  try {
+    splitter.end();
+  } catch (e) {
+    const why = e instanceof JsonArraySplitError ? e.message : 'not valid JSON';
+    throw new WorkerError('bad_response', res.status, bytes === 0 ? 'json: empty body' : `json: ${why}, ${bytes} bytes`);
+  }
+  if (batch.length > 0) await sink.onBatch(batch, meta);
 }
 
 async function discard(res: Response): Promise<void> {

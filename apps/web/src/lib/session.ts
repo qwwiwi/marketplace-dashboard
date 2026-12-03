@@ -8,7 +8,7 @@ import { cache } from 'react';
 import { allowedUserByEmail, resolveViewer, type Viewer } from './auth.ts';
 import { db } from './db.ts';
 import { authConfig } from './env.ts';
-import { supabaseServer, verifiedClaims } from './supabase.ts';
+import { currentAccount, supabaseServer, verifiedClaims } from './supabase.ts';
 
 export async function supabaseForRequest() {
   const store = await cookies();
@@ -26,6 +26,7 @@ export const getViewer = cache(async (): Promise<Viewer> => {
   return resolveViewer({
     getClaims: () => verifiedClaims(client),
     lookup: (email) => allowedUserByEmail(db(), email),
+    currentAccount: () => currentAccount(client),
     issuer: authConfig().issuer,
     now: () => new Date(),
   });

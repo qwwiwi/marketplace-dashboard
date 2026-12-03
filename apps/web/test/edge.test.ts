@@ -57,6 +57,14 @@ describe('edge header gate in the proxy', () => {
     expect(r.status).toBe(200);
   });
 
+  it('every answer allows the photo CDNs, without a database', async () => {
+    const proxy = await freshProxy({});
+    for (const path of ['/login', '/', '/products']) {
+      const csp = (await proxy(request(path))).headers.get('content-security-policy') ?? '';
+      expect(csp.split('; '), path).toContain("img-src 'self' data: https://*.wbbasket.ru https://*.ozone.ru");
+    }
+  });
+
   it('invalid secret (short, foreign characters, empty) -> the proxy fails closed', async () => {
     for (const bad of ['', 'x'.repeat(31), `${'x'.repeat(32)}-`]) {
       const proxy = await freshProxy({ MPDASH_EDGE_SECRET: bad });

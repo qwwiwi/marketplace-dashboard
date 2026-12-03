@@ -40,6 +40,7 @@ export async function revokeKey(form: FormData): Promise<void> {
   const p = RevokeForm.safeParse({ id: form.get('id') });
   if (!p.success) return;
   // A DB failure goes to the cabinet error boundary ((app)/error.tsx) with a generic message.
-  await revokeApiKey(db(), p.data.id);
+  // Only manual keys here: a device is disconnected on «Подключения и API» (journaled).
+  await revokeApiKey(db(), p.data.id, { manualOnly: true });
   revalidatePath('/keys');
 }

@@ -24,7 +24,8 @@ export class TtlCache<T> {
   constructor(o: TtlCacheOptions) {
     this.ttlMs = o.ttlMs;
     this.max = o.max;
-    this.now = o.now ?? Date.now;
+    // Read Date.now at call time, not at construction: a test clock that replaces it must be seen.
+    this.now = o.now ?? (() => Date.now());
   }
 
   size(): number {
@@ -44,6 +45,12 @@ export class TtlCache<T> {
     const value = load();
     const entry: Entry<T> = { at: now, value };
     this.entries.set(key, entry);
+    // Drop the expired entries here, or a key that is never asked again would stay for ever. The
+    // whole map is scanned (it holds at most `max` entries), not only its front: a clock that went
+    // back leaves an expired entry behind a fresh one.
+    for (const [k, e] of this.entries) {
+      if (now - e.at >= this.ttlMs) this.entries.delete(k);
+    }
     while (this.entries.size > this.max) {
       const oldest = this.entries.keys().next();
       if (oldest.done) break;

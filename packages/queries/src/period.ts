@@ -4,21 +4,26 @@
 import { z } from 'zod';
 
 import { QueryError } from './common.ts';
-import { addDays, boolParam, daysInclusive, intParam, IsoDate, mskDate } from './util.ts';
+import { MARKETPLACES, ONLY_MARKETPLACE } from './marketplaces.ts';
+import { addDays, boolParam, daysInclusive, intParam, IsoDate, MARKETPLACE_VALUES, mskDate } from './util.ts';
 
 export const MAX_PERIOD_DAYS = 366;
 
+/**
+ * The periods of the cabinet are week, 30d and 90d; day, today and
+ * month (= 30d) stay accepted for the clients that already send them.
+ */
+export const PERIOD_KINDS = ['week', '30d', '90d', 'day', 'today', 'month', 'custom'] as const;
 export const PeriodKind = z
-  .enum(['day', 'today', 'week', 'month', 'custom'])
+  .enum(PERIOD_KINDS)
   .meta({
     description:
-      'day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; ' +
-      'month – 30 full days ending yesterday; custom – from..to',
+      'week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)',
   });
 
 export const MarketplaceFilter = z
-  .enum(['all', 'wb', 'ozon'])
-  .meta({ description: 'all – both marketplaces, wb – Wildberries, ozon – Ozon' });
+  .enum(['all', ...MARKETPLACES])
+  .meta({ description: `all – ${ONLY_MARKETPLACE ? 'the whole cabinet' : 'both marketplaces'}, ${MARKETPLACE_VALUES}` });
 
 /** Raw fields; every endpoint with a period extends this and adds periodRefine. */
 export const periodFields = {
@@ -106,8 +111,13 @@ export function resolvePeriod(
       from = addDays(yesterday, -6);
       to = yesterday;
       break;
+    case '30d':
     case 'month':
       from = addDays(yesterday, -29);
+      to = yesterday;
+      break;
+    case '90d':
+      from = addDays(yesterday, -89);
       to = yesterday;
       break;
     case 'custom':

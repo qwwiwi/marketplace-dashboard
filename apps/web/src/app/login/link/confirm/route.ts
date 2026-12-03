@@ -6,7 +6,7 @@ import { type NextRequest, NextResponse } from 'next/server';
 import { EDGE_HEADER, edgeAllowed } from '@mpdash/queries/edge';
 
 import { edgeSecret } from '@/lib/env.ts';
-import { clientKey } from '@/lib/login-limit.ts';
+import { limiterKey } from '@/lib/login-limit.ts';
 import { linkLoginRedirect, sameOrigin, tgLoginLimiter } from '@/lib/tg-login.ts';
 import { type PendingCookie, readCapped, requestClient, telegramDeps, withCookies } from '@/lib/tg-session.ts';
 
@@ -21,7 +21,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const text = await readCapped(request, MAX_BODY);
   const token = text === null ? null : new URLSearchParams(text).get('t');
   const pending: PendingCookie[] = [];
-  const to = await linkLoginRedirect(token, clientKey(h.get('x-forwarded-for')), tgLoginLimiter(), telegramDeps(requestClient(request, pending)));
+  const to = await linkLoginRedirect(token, limiterKey(h.get('x-forwarded-for')), tgLoginLimiter(), telegramDeps(requestClient(request, pending)));
   // Relative Location: the browser resolves it against the public host it is on.
   const res = new NextResponse(null, { status: 303, headers: { Location: to } });
   return withCookies(res, pending);

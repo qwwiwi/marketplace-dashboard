@@ -7,11 +7,12 @@ import { inject } from 'vitest';
 
 import { connect } from '@mpdash/queries';
 
+import { withDeviceKeys } from '../src/device.ts';
 import { createMcpApp, type McpDeps } from '../src/app.ts';
 import { createTokenVerifier } from '../src/auth.ts';
 import { setLogSink } from '../src/log.ts';
 
-export { closeDb, NOW, OWNER, type TestDb } from '../../api/test/helpers.ts';
+export { closeDb, issueDeviceKey, NOW, OWNER, seedKeys, type TestDb } from '../../api/test/helpers.ts';
 import { NOW, seed as apiSeed, type TestDb, testDb as apiTestDb } from '../../api/test/helpers.ts';
 
 /** Fixture of the REST tests plus the MCP side (0018): the test OAuth client, sub of the users. */
@@ -90,12 +91,17 @@ export function testMcp(
     docsUrl: 'https://mpdash.example.com/api/docs',
     trustProxy: true,
     logKey: LOG_KEY,
-    verify: createTokenVerifier({
-      jwks: s.jwks,
-      issuer: ISSUER,
-      audience: RESOURCE,
-      allowedUsers: allowedUsers ?? [OWNER_ID, SELLER_ID],
+    // As main.ts composes it: device keys (0025), else OAuth tokens.
+    verify: withDeviceKeys({
       db: db.read,
+      allowedUsers: allowedUsers ?? [OWNER_ID, SELLER_ID],
+      oauth: createTokenVerifier({
+        jwks: s.jwks,
+        issuer: ISSUER,
+        audience: RESOURCE,
+        allowedUsers: allowedUsers ?? [OWNER_ID, SELLER_ID],
+        db: db.read,
+      }),
     }),
     ...rest,
   });

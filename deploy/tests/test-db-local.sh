@@ -476,6 +476,9 @@ insert into mart.total_day (day, orders_qty, orders_sum, buyouts_sum, ad_spend, 
 insert into mart.account_day (day, account_id, marketplace, orders_qty, orders_sum, ad_spend) values
   ('2026-11-03', 1, 'wb', 3, 300, 30), ('2026-11-03', 2, 'ozon', 7, 700, 7),
   ('2026-11-04', 1, 'wb', 4, 400, 40);
+-- Every unit priced, as mart.recompute writes it (0022: a null counter = not recomputed).
+update mart.total_day set orders_unpriced_qty = 0;
+update mart.account_day set orders_unpriced_qty = 0;
 EOF
 # As a mpdash role through the real lib.sh path (TCP + SCRAM, password via stdin).
 as_role() {
@@ -525,6 +528,9 @@ insert into mart.total_day (day, buyouts_sum, payout, cogs, margin) values
 insert into mart.account_day (day, account_id, marketplace, buyouts_sum, cogs, margin)
   select d::date, a.id, a.marketplace, 500, 250, 150
   from core.account a cross join generate_series('2026-10-03'::date, '2026-10-04', '1 day') d;
+-- 0028: a margin also needs the financial report of every cabinet day (core.finance_day).
+insert into core.finance_day (account_id, day)
+  select a.id, d::date from core.account a cross join generate_series('2026-09-29'::date, '2026-10-04', '1 day') d;
 EOF
 v9="$(echo "select period || ' ' || coalesce(cogs::text, 'null') || ' ' || coalesce(margin::text, 'null') || ' ' || coalesce(margin_pct::text, 'null')
             from mart.period_compare('2026-10-03', '2026-10-04', 'all') order by period;" | as_role mpdash_read | tr '\n' '|')"
@@ -577,6 +583,11 @@ insert into mart.total_day (day, buyouts_sum, payout, cogs, margin) values
   ('2026-08-01', 1000, 800, 500, 300), ('2026-08-03', 1000, 800, 500, 300);
 insert into mart.account_day (day, account_id, marketplace, buyouts_sum, cogs, margin)
   select '2026-07-01', id, 'wb', 100, 50, 30 from core.account where external_id = '1';
+-- 0028: the reports of these days are loaded, so only the cost price decides below.
+insert into core.finance_day (account_id, day)
+  select a.id, d from core.account a
+  cross join (values ('2026-05-01'::date), ('2026-06-01'), ('2026-07-01'), ('2026-08-01'), ('2026-08-02'), ('2026-08-03')) v(d)
+  on conflict do nothing;
 EOF
 c1="$(echo "select coalesce(cogs::text, 'null') from mart.period_compare('2026-08-01', '2026-08-03', 'all') where period = 'current';" | as_role mpdash_read)"
 [ "$c1" = "null" ] && ok "T12k period_compare: a missing calendar day means no cogs" || bad "T12k missing day: $c1"

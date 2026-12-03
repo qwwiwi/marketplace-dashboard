@@ -67,9 +67,11 @@ components:
         kind:
           type: string
           enum:
+            - week
+            - 30d
+            - 90d
             - day
             - today
-            - week
             - month
             - custom
         from:
@@ -114,6 +116,9 @@ components:
       properties:
         totals:
           $ref: "#/components/schemas/Totals"
+        buyouts_incomplete:
+          type: boolean
+          description: "true – the sale accruals of Ozon are not loaded for some day of the period (accruals_loaded): its buyouts are unknown, so buyouts_*, buyout_rate, drr_buyouts, cogs and margin are null, not the sum of the loaded days"
         previous:
           anyOf:
             - $ref: "#/components/schemas/Totals"
@@ -123,6 +128,10 @@ components:
           anyOf:
             - $ref: "#/components/schemas/TotalsChange"
             - type: "null"
+        accruals_loaded:
+          anyOf:
+            - $ref: "#/components/schemas/AccrualsLoaded"
+            - type: "null"
         by_marketplace:
           type: array
           items:
@@ -130,6 +139,9 @@ components:
             properties:
               totals:
                 $ref: "#/components/schemas/Totals"
+              buyouts_incomplete:
+                type: boolean
+                description: "true – the sale accruals of Ozon are not loaded for some day of the period (accruals_loaded): its buyouts are unknown, so buyouts_*, buyout_rate, drr_buyouts, cogs and margin are null, not the sum of the loaded days"
               previous:
                 anyOf:
                   - $ref: "#/components/schemas/Totals"
@@ -147,14 +159,17 @@ components:
                 description: "Marketplace: wb – Wildberries, ozon – Ozon"
             required:
               - totals
+              - buyouts_incomplete
               - previous
               - change
               - marketplace
           description: Per marketplace (only with marketplace=all)
       required:
         - totals
+        - buyouts_incomplete
         - previous
         - change
+        - accruals_loaded
         - by_marketplace
     Totals:
       type: object
@@ -167,6 +182,14 @@ components:
           type:
             - number
             - "null"
+        orders_unpriced_qty:
+          type:
+            - number
+            - "null"
+        orders_unpriced_share:
+          type:
+            - number
+            - "null"
         cancels_qty:
           type:
             - number
@@ -179,11 +202,23 @@ components:
           type:
             - number
             - "null"
+        buyouts_unpriced_qty:
+          type:
+            - number
+            - "null"
+        buyouts_unpriced_share:
+          type:
+            - number
+            - "null"
         returns_qty:
           type:
             - number
             - "null"
         returns_sum:
+          type:
+            - number
+            - "null"
+        returns_unpriced_qty:
           type:
             - number
             - "null"
@@ -230,11 +265,16 @@ components:
       required:
         - orders_qty
         - orders_sum
+        - orders_unpriced_qty
+        - orders_unpriced_share
         - cancels_qty
         - buyouts_qty
         - buyouts_sum
+        - buyouts_unpriced_qty
+        - buyouts_unpriced_share
         - returns_qty
         - returns_sum
+        - returns_unpriced_qty
         - ad_spend
         - ad_orders
         - drr
@@ -245,7 +285,7 @@ components:
         - margin_pct
         - buyout_rate
         - avg_check
-      description: Metrics of GET /metrics; cogs and margin are null without full cost price coverage
+      description: Metrics of GET /metrics; orders_sum and drr at the seller price (предельная цена), the only base of orders; buyouts_sum at the buyer price (WB finishedPrice). *_unpriced_qty > 0 means the sum is the known part, null while every unit has no price (unknown, not 0; a window without units is 0); *_unpriced_share is that quantity / all units of the window. While the share is under 0.02, ratios (drr, avg_check, drr_buyouts, margin_pct) and changes are computed on the priced units; from 0.02 they are null; cogs and margin are null without full cost price coverage
     TotalsChange:
       type: object
       properties:
@@ -253,15 +293,25 @@ components:
           $ref: "#/components/schemas/Change"
         orders_sum:
           $ref: "#/components/schemas/Change"
+        orders_unpriced_qty:
+          $ref: "#/components/schemas/Change"
+        orders_unpriced_share:
+          $ref: "#/components/schemas/Change"
         cancels_qty:
           $ref: "#/components/schemas/Change"
         buyouts_qty:
           $ref: "#/components/schemas/Change"
         buyouts_sum:
           $ref: "#/components/schemas/Change"
+        buyouts_unpriced_qty:
+          $ref: "#/components/schemas/Change"
+        buyouts_unpriced_share:
+          $ref: "#/components/schemas/Change"
         returns_qty:
           $ref: "#/components/schemas/Change"
         returns_sum:
+          $ref: "#/components/schemas/Change"
+        returns_unpriced_qty:
           $ref: "#/components/schemas/Change"
         ad_spend:
           $ref: "#/components/schemas/Change"
@@ -286,11 +336,16 @@ components:
       required:
         - orders_qty
         - orders_sum
+        - orders_unpriced_qty
+        - orders_unpriced_share
         - cancels_qty
         - buyouts_qty
         - buyouts_sum
+        - buyouts_unpriced_qty
+        - buyouts_unpriced_share
         - returns_qty
         - returns_sum
+        - returns_unpriced_qty
         - ad_spend
         - ad_orders
         - drr
@@ -316,6 +371,17 @@ components:
       required:
         - abs
         - pct
+    AccrualsLoaded:
+      type: object
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+      required:
+        - from
+        - to
+      description: "The last days in a row with loaded sale accruals of Ozon: for a period inside them the buyouts are known"
     Error:
       type: object
       properties:
@@ -394,11 +460,16 @@ components:
           items:
             $ref: "#/components/schemas/DailyPoint"
           description: Previous period, same length (compare=true)
+        accruals_loaded:
+          anyOf:
+            - $ref: "#/components/schemas/AccrualsLoaded"
+            - type: "null"
       required:
         - metrics
         - product_id
         - series
         - previous
+        - accruals_loaded
     DailyPoint:
       type: object
       properties:
@@ -411,9 +482,45 @@ components:
               - number
               - "null"
           description: Requested metric -> value
+        incomplete:
+          type:
+            - boolean
+            - "null"
+          description: "true – some orders of the day have no seller price (orders_unpriced_qty > 0): orders_sum is the known part, null while no order of the day has one; drr and avg_check are null only from orders_unpriced_share 0.02; null – the day is not computed"
+        orders_unpriced_qty:
+          type:
+            - integer
+            - "null"
+          description: Ordered units of the day without a seller price
+        orders_unpriced_share:
+          type:
+            - number
+            - "null"
+          description: orders_unpriced_qty / orders_qty of the day (0.01 = 1%)
+        buyouts_incomplete:
+          type:
+            - boolean
+            - "null"
+          description: "true – some buyouts or returns of the day have no buyer price (buyouts_unpriced_qty, returns_unpriced_qty): buyouts_sum / returns_sum is the known part, null while no unit of the day has one; drr_buyouts and margin_pct are null only from buyouts_unpriced_share 0.02; null – the day is not computed. Also true, with buyouts_unpriced_qty null, when the sale accruals of Ozon are not loaded for the day (accruals_loaded): the buyouts are unknown and every metric over them is null"
+        buyouts_unpriced_qty:
+          type:
+            - integer
+            - "null"
+          description: Buyout units of the day without a buyer price; null – the day is not computed or its buyouts are unknown
+        returns_unpriced_qty:
+          type:
+            - integer
+            - "null"
+          description: Return units of the day without a buyer price; null – the day is not computed
       required:
         - day
         - values
+        - incomplete
+        - orders_unpriced_qty
+        - orders_unpriced_share
+        - buyouts_incomplete
+        - buyouts_unpriced_qty
+        - returns_unpriced_qty
     ProductsResponse:
       type: object
       properties:
@@ -455,9 +562,20 @@ components:
             $ref: "#/components/schemas/ProductRow"
         page:
           $ref: "#/components/schemas/Page"
+        unlinked:
+          $ref: "#/components/schemas/UnlinkedOrders"
+        history_from:
+          $ref: "#/components/schemas/HistoryFrom"
+        accruals_loaded:
+          anyOf:
+            - $ref: "#/components/schemas/AccrualsLoaded"
+            - type: "null"
       required:
         - items
         - page
+        - unlinked
+        - history_from
+        - accruals_loaded
     ProductRow:
       type: object
       properties:
@@ -498,8 +616,136 @@ components:
           description: Unified product (app.item) linking WB and Ozon cards
         is_archived:
           type: boolean
+        ozon_sku:
+          type:
+            - string
+            - "null"
+          description: Ozon SKU (the article of the public page); null for WB or while unknown
+        public_url:
+          type:
+            - string
+            - "null"
+          description: "Public product page: wildberries.ru by nmID, ozon.ru by SKU (not by product_id); null while the id is unknown"
         metrics:
-          $ref: "#/components/schemas/ProductMetrics"
+          type: object
+          properties:
+            orders_qty:
+              type:
+                - number
+                - "null"
+            orders_sum:
+              type:
+                - number
+                - "null"
+            orders_unpriced_qty:
+              type:
+                - number
+                - "null"
+            orders_unpriced_share:
+              type:
+                - number
+                - "null"
+            cancels_qty:
+              type:
+                - number
+                - "null"
+            buyouts_qty:
+              type:
+                - number
+                - "null"
+            buyouts_sum:
+              type:
+                - number
+                - "null"
+            buyouts_unpriced_qty:
+              type:
+                - number
+                - "null"
+            buyouts_unpriced_share:
+              type:
+                - number
+                - "null"
+            returns_qty:
+              type:
+                - number
+                - "null"
+            returns_sum:
+              type:
+                - number
+                - "null"
+            returns_unpriced_qty:
+              type:
+                - number
+                - "null"
+            buyout_rate:
+              type:
+                - number
+                - "null"
+            views:
+              type:
+                - number
+                - "null"
+            add_to_cart:
+              type:
+                - number
+                - "null"
+            ad_spend:
+              type:
+                - number
+                - "null"
+            drr:
+              type:
+                - number
+                - "null"
+            commission:
+              type:
+                - number
+                - "null"
+            logistics:
+              type:
+                - number
+                - "null"
+            payout:
+              type:
+                - number
+                - "null"
+            cogs:
+              type:
+                - number
+                - "null"
+            margin:
+              type:
+                - number
+                - "null"
+            margin_pct:
+              type:
+                - number
+                - "null"
+          required:
+            - orders_qty
+            - orders_sum
+            - orders_unpriced_qty
+            - orders_unpriced_share
+            - cancels_qty
+            - buyouts_qty
+            - buyouts_sum
+            - buyouts_unpriced_qty
+            - buyouts_unpriced_share
+            - returns_qty
+            - returns_sum
+            - returns_unpriced_qty
+            - buyout_rate
+            - views
+            - add_to_cart
+            - ad_spend
+            - drr
+            - commission
+            - logistics
+            - payout
+            - cogs
+            - margin
+            - margin_pct
+          description: "orders_sum, buyouts_sum, returns_sum: null while every unit has no price (the *_unpriced_qty counter equals the units), sorted last; 0 without units. commission, logistics, payout: null when a calendar day of the period has no loaded financial report of the cabinet (core.finance_day; finance_incomplete tells a part from none); a loaded report without a line of a field is 0; margin and margin_pct are null without payout. Sorting by these fields puts the null ones last"
         previous:
           anyOf:
             - $ref: "#/components/schemas/ProductMetrics"
@@ -512,15 +758,25 @@ components:
                   $ref: "#/components/schemas/Change"
                 orders_sum:
                   $ref: "#/components/schemas/Change"
+                orders_unpriced_qty:
+                  $ref: "#/components/schemas/Change"
+                orders_unpriced_share:
+                  $ref: "#/components/schemas/Change"
                 cancels_qty:
                   $ref: "#/components/schemas/Change"
                 buyouts_qty:
                   $ref: "#/components/schemas/Change"
                 buyouts_sum:
                   $ref: "#/components/schemas/Change"
+                buyouts_unpriced_qty:
+                  $ref: "#/components/schemas/Change"
+                buyouts_unpriced_share:
+                  $ref: "#/components/schemas/Change"
                 returns_qty:
                   $ref: "#/components/schemas/Change"
                 returns_sum:
+                  $ref: "#/components/schemas/Change"
+                returns_unpriced_qty:
                   $ref: "#/components/schemas/Change"
                 buyout_rate:
                   $ref: "#/components/schemas/Change"
@@ -547,11 +803,16 @@ components:
               required:
                 - orders_qty
                 - orders_sum
+                - orders_unpriced_qty
+                - orders_unpriced_share
                 - cancels_qty
                 - buyouts_qty
                 - buyouts_sum
+                - buyouts_unpriced_qty
+                - buyouts_unpriced_share
                 - returns_qty
                 - returns_sum
+                - returns_unpriced_qty
                 - buyout_rate
                 - views
                 - add_to_cart
@@ -564,11 +825,21 @@ components:
                 - margin
                 - margin_pct
             - type: "null"
+          description: null while the previous period starts before history_from.orders of the marketplace; ad_spend and drr without change before history_from.ads
+        previous_partial:
+          type: boolean
+          description: "The previous period starts before the history of the marketplace: no change"
+        finance_incomplete:
+          type: boolean
+          description: "The financial report of the cabinet is loaded for some days of the period but not all: commission, logistics, payout and margin are null («неполные данные»), not the sum of the reported days"
+        buyouts_incomplete:
+          type: boolean
+          description: "true – the sale accruals of Ozon are not loaded for some day of the period (accruals_loaded): its buyouts are unknown, so buyouts_*, buyout_rate, drr_buyouts, cogs and margin are null, not the sum of the loaded days"
         stock_available:
           type:
             - integer
             - "null"
-          description: Units available on the last stock snapshot
+          description: Units available on the last stock snapshot, on the marketplace's and the seller's own warehouses
         days_of_stock:
           type:
             - number
@@ -585,9 +856,14 @@ components:
         - category
         - item_id
         - is_archived
+        - ozon_sku
+        - public_url
         - metrics
         - previous
         - change
+        - previous_partial
+        - finance_incomplete
+        - buyouts_incomplete
         - stock_available
         - days_of_stock
     ProductMetrics:
@@ -598,6 +874,14 @@ components:
             - number
             - "null"
         orders_sum:
+          type:
+            - number
+            - "null"
+        orders_unpriced_qty:
+          type:
+            - number
+            - "null"
+        orders_unpriced_share:
           type:
             - number
             - "null"
@@ -613,11 +897,23 @@ components:
           type:
             - number
             - "null"
+        buyouts_unpriced_qty:
+          type:
+            - number
+            - "null"
+        buyouts_unpriced_share:
+          type:
+            - number
+            - "null"
         returns_qty:
           type:
             - number
             - "null"
         returns_sum:
+          type:
+            - number
+            - "null"
+        returns_unpriced_qty:
           type:
             - number
             - "null"
@@ -668,11 +964,16 @@ components:
       required:
         - orders_qty
         - orders_sum
+        - orders_unpriced_qty
+        - orders_unpriced_share
         - cancels_qty
         - buyouts_qty
         - buyouts_sum
+        - buyouts_unpriced_qty
+        - buyouts_unpriced_share
         - returns_qty
         - returns_sum
+        - returns_unpriced_qty
         - buyout_rate
         - views
         - add_to_cart
@@ -697,6 +998,59 @@ components:
         - limit
         - offset
         - total
+    UnlinkedOrders:
+      type: object
+      properties:
+        orders_qty:
+          type: integer
+        orders_sum:
+          type:
+            - number
+            - "null"
+          description: At the seller price, as orders_sum of a product; null while no unit has a price
+        orders_unpriced_qty:
+          type: integer
+      required:
+        - orders_qty
+        - orders_sum
+        - orders_unpriced_qty
+      description: "Ozon orders of the period whose article is not in the product list of Ozon (archived or deleted there) or belongs to two products. The summary counts them, no item does: the Ozon items of all pages plus unlinked = the orders of Ozon in the summary. Follows period and marketplace, not q"
+    HistoryFrom:
+      type: object
+      properties:
+        orders:
+          type: object
+          properties:
+            wb:
+              type:
+                - string
+                - "null"
+            ozon:
+              type:
+                - string
+                - "null"
+          required:
+            - wb
+            - ozon
+          description: First day with orders in mart per marketplace (the latest start of its cabinets); null – no orders yet. A product is compared by the start of its own cabinet
+        ads:
+          type: object
+          properties:
+            wb:
+              type:
+                - string
+                - "null"
+            ozon:
+              type:
+                - string
+                - "null"
+          required:
+            - wb
+            - ozon
+          description: First day of the ad statistics per marketplace (the latest start of its advertising cabinets); null – none
+      required:
+        - orders
+        - ads
     ProductCardResponse:
       type: object
       properties:
@@ -772,6 +1126,16 @@ components:
               description: Unified product (app.item) linking WB and Ozon cards
             is_archived:
               type: boolean
+            ozon_sku:
+              type:
+                - string
+                - "null"
+              description: Ozon SKU (the article of the public page); null for WB or while unknown
+            public_url:
+              type:
+                - string
+                - "null"
+              description: "Public product page: wildberries.ru by nmID, ozon.ru by SKU (not by product_id); null while the id is unknown"
           required:
             - id
             - marketplace
@@ -783,8 +1147,128 @@ components:
             - category
             - item_id
             - is_archived
+            - ozon_sku
+            - public_url
         metrics:
-          $ref: "#/components/schemas/ProductMetrics"
+          type: object
+          properties:
+            orders_qty:
+              type:
+                - number
+                - "null"
+            orders_sum:
+              type:
+                - number
+                - "null"
+            orders_unpriced_qty:
+              type:
+                - number
+                - "null"
+            orders_unpriced_share:
+              type:
+                - number
+                - "null"
+            cancels_qty:
+              type:
+                - number
+                - "null"
+            buyouts_qty:
+              type:
+                - number
+                - "null"
+            buyouts_sum:
+              type:
+                - number
+                - "null"
+            buyouts_unpriced_qty:
+              type:
+                - number
+                - "null"
+            buyouts_unpriced_share:
+              type:
+                - number
+                - "null"
+            returns_qty:
+              type:
+                - number
+                - "null"
+            returns_sum:
+              type:
+                - number
+                - "null"
+            returns_unpriced_qty:
+              type:
+                - number
+                - "null"
+            buyout_rate:
+              type:
+                - number
+                - "null"
+            views:
+              type:
+                - number
+                - "null"
+            add_to_cart:
+              type:
+                - number
+                - "null"
+            ad_spend:
+              type:
+                - number
+                - "null"
+            drr:
+              type:
+                - number
+                - "null"
+            commission:
+              type:
+                - number
+                - "null"
+            logistics:
+              type:
+                - number
+                - "null"
+            payout:
+              type:
+                - number
+                - "null"
+            cogs:
+              type:
+                - number
+                - "null"
+            margin:
+              type:
+                - number
+                - "null"
+            margin_pct:
+              type:
+                - number
+                - "null"
+          required:
+            - orders_qty
+            - orders_sum
+            - orders_unpriced_qty
+            - orders_unpriced_share
+            - cancels_qty
+            - buyouts_qty
+            - buyouts_sum
+            - buyouts_unpriced_qty
+            - buyouts_unpriced_share
+            - returns_qty
+            - returns_sum
+            - returns_unpriced_qty
+            - buyout_rate
+            - views
+            - add_to_cart
+            - ad_spend
+            - drr
+            - commission
+            - logistics
+            - payout
+            - cogs
+            - margin
+            - margin_pct
+          description: "orders_sum, buyouts_sum, returns_sum: null while every unit has no price (the *_unpriced_qty counter equals the units), sorted last; 0 without units. commission, logistics, payout: null when a calendar day of the period has no loaded financial report of the cabinet (core.finance_day; finance_incomplete tells a part from none); a loaded report without a line of a field is 0; margin and margin_pct are null without payout. Sorting by these fields puts the null ones last"
         previous:
           anyOf:
             - $ref: "#/components/schemas/ProductMetrics"
@@ -797,15 +1281,25 @@ components:
                   $ref: "#/components/schemas/Change"
                 orders_sum:
                   $ref: "#/components/schemas/Change"
+                orders_unpriced_qty:
+                  $ref: "#/components/schemas/Change"
+                orders_unpriced_share:
+                  $ref: "#/components/schemas/Change"
                 cancels_qty:
                   $ref: "#/components/schemas/Change"
                 buyouts_qty:
                   $ref: "#/components/schemas/Change"
                 buyouts_sum:
                   $ref: "#/components/schemas/Change"
+                buyouts_unpriced_qty:
+                  $ref: "#/components/schemas/Change"
+                buyouts_unpriced_share:
+                  $ref: "#/components/schemas/Change"
                 returns_qty:
                   $ref: "#/components/schemas/Change"
                 returns_sum:
+                  $ref: "#/components/schemas/Change"
+                returns_unpriced_qty:
                   $ref: "#/components/schemas/Change"
                 buyout_rate:
                   $ref: "#/components/schemas/Change"
@@ -832,11 +1326,16 @@ components:
               required:
                 - orders_qty
                 - orders_sum
+                - orders_unpriced_qty
+                - orders_unpriced_share
                 - cancels_qty
                 - buyouts_qty
                 - buyouts_sum
+                - buyouts_unpriced_qty
+                - buyouts_unpriced_share
                 - returns_qty
                 - returns_sum
+                - returns_unpriced_qty
                 - buyout_rate
                 - views
                 - add_to_cart
@@ -849,6 +1348,25 @@ components:
                 - margin
                 - margin_pct
             - type: "null"
+          description: null while the previous period starts before history_from.orders of the marketplace; ad_spend and drr without change before history_from.ads
+        history_from:
+          $ref: "#/components/schemas/HistoryFrom"
+        current_partial:
+          type: boolean
+          description: "The period starts before history_from.orders of the marketplace: the sums are partial"
+        previous_partial:
+          type: boolean
+          description: "The previous period starts before history_from.orders: no change"
+        finance_incomplete:
+          type: boolean
+          description: "The financial report of the cabinet is loaded for some days of the period but not all: commission, logistics, payout and margin are null («неполные данные»), not the sum of the reported days"
+        buyouts_incomplete:
+          type: boolean
+          description: "true – the sale accruals of Ozon are not loaded for some day of the period (accruals_loaded): its buyouts are unknown, so buyouts_*, buyout_rate, drr_buyouts, cogs and margin are null, not the sum of the loaded days"
+        accruals_loaded:
+          anyOf:
+            - $ref: "#/components/schemas/AccrualsLoaded"
+            - type: "null"
         funnel:
           $ref: "#/components/schemas/Funnel"
         stocks:
@@ -859,7 +1377,15 @@ components:
                 - string
                 - "null"
             total_available:
-              type: integer
+              type:
+                - integer
+                - "null"
+              description: null without any stock snapshot of the product (not 0)
+            snapshot_at:
+              type:
+                - string
+                - "null"
+              description: "When the stock was read (ISO 8601): the older of the two kinds of warehouses that have goods"
             warehouses:
               type: array
               items:
@@ -867,13 +1393,23 @@ components:
           required:
             - snapshot_date
             - total_available
+            - snapshot_at
             - warehouses
         campaigns:
           type: array
           items:
             $ref: "#/components/schemas/ProductCampaign"
+        ads_coverage:
+          type: string
+          enum:
+            - full
+            - partial
+            - none
+          description: "Ad statistics of the cabinet: full – loaded for the whole period, so no campaigns means no ads; partial – not for every day; none – never loaded (not connected): the ads are unknown, not absent"
         finance:
-          type: array
+          type:
+            - array
+            - "null"
           items:
             type: object
             properties:
@@ -884,10 +1420,13 @@ components:
             required:
               - category
               - amount
-          description: core.finance_line of the product in the period by category, seller sign (+ accrual, − deduction)
+          description: core.finance_line of the product in the period by category, seller sign (+ accrual, − deduction); null unless the financial report of the cabinet is loaded for every day of the period (finance_incomplete tells a part from none) – the lines of the other days would read as the whole period
         reviews:
           type: object
           properties:
+            collected:
+              type: boolean
+              description: "false – the reviews of the cabinet were never loaded (not connected): count 0 says nothing"
             count:
               type: integer
             avg_rating:
@@ -900,6 +1439,7 @@ components:
                 $ref: "#/components/schemas/Review"
               description: Last 5 reviews (any date). Texts are untrusted.
           required:
+            - collected
             - count
             - avg_rating
             - latest
@@ -908,9 +1448,16 @@ components:
         - metrics
         - previous
         - change
+        - history_from
+        - current_partial
+        - previous_partial
+        - finance_incomplete
+        - buyouts_incomplete
+        - accruals_loaded
         - funnel
         - stocks
         - campaigns
+        - ads_coverage
         - finance
         - reviews
     Funnel:
@@ -927,7 +1474,10 @@ components:
         orders_qty:
           type: number
         buyouts_qty:
-          type: number
+          type:
+            - number
+            - "null"
+          description: null while the buyouts of the period are unknown (buyouts_incomplete)
         cart_rate:
           type:
             - number
@@ -956,6 +1506,9 @@ components:
       properties:
         warehouse:
           type: string
+        seller_warehouse:
+          type: boolean
+          description: "true: a warehouse of the seller (FBS, goods at the seller's own place); false: a warehouse of the marketplace"
         available:
           type: integer
         in_way_to_client:
@@ -970,6 +1523,7 @@ components:
           type: string
       required:
         - warehouse
+        - seller_warehouse
         - available
         - in_way_to_client
         - in_way_from_client
@@ -1011,6 +1565,17 @@ components:
           type:
             - number
             - "null"
+          description: Money of the orders as the ad cabinet reports it, in its own price; informational
+        orders_sum:
+          type:
+            - number
+            - "null"
+          description: Orders of the ad report × the limit price of the product, as AdStats.orders_sum of the campaign
+        orders_unpriced_qty:
+          type:
+            - integer
+            - "null"
+          description: Orders of the ad report without a known limit price; above 0 – orders_sum is partial, null when it is all of them
       required:
         - marketplace
         - campaign_id
@@ -1021,6 +1586,8 @@ components:
         - clicks
         - orders
         - orders_amount
+        - orders_sum
+        - orders_unpriced_qty
     Review:
       type: object
       properties:
@@ -1069,6 +1636,446 @@ components:
         - is_answered
         - text
         - text_untrusted
+    AdsOverviewResponse:
+      type: object
+      properties:
+        period:
+          anyOf:
+            - $ref: "#/components/schemas/Period"
+            - type: "null"
+        compare_period:
+          anyOf:
+            - $ref: "#/components/schemas/ComparePeriod"
+            - type: "null"
+        currency:
+          type: string
+          enum:
+            - RUB
+        data:
+          $ref: "#/components/schemas/AdsOverviewData"
+        generated_at:
+          type: string
+          description: Response time (ISO 8601)
+        data_fresh_at:
+          type:
+            - string
+            - "null"
+          description: Oldest of the last successful syncs per source (ISO 8601); null before the first one
+      required:
+        - period
+        - compare_period
+        - currency
+        - data
+        - generated_at
+        - data_fresh_at
+    AdsOverviewData:
+      type: object
+      properties:
+        total:
+          $ref: "#/components/schemas/AdBlock"
+        wb:
+          anyOf:
+            - $ref: "#/components/schemas/AdBlock"
+            - type: "null"
+        ozon:
+          anyOf:
+            - $ref: "#/components/schemas/AdBlock"
+            - type: "null"
+        daily:
+          type: array
+          items:
+            type: object
+            properties:
+              day:
+                type: string
+              total:
+                $ref: "#/components/schemas/AdMetrics"
+              wb:
+                anyOf:
+                  - $ref: "#/components/schemas/AdMetrics"
+                  - type: "null"
+              ozon:
+                anyOf:
+                  - $ref: "#/components/schemas/AdMetrics"
+                  - type: "null"
+            required:
+              - day
+              - total
+              - wb
+              - ozon
+        campaigns:
+          type: object
+          properties:
+            total:
+              type: integer
+              description: Campaigns with statistics in the period
+            items:
+              type: array
+              items:
+                type: object
+                properties:
+                  marketplace:
+                    type: string
+                    enum:
+                      - wb
+                      - ozon
+                    description: "Marketplace: wb – Wildberries, ozon – Ozon"
+                  account_id:
+                    type: integer
+                  campaign_id:
+                    type: string
+                  name:
+                    type:
+                      - string
+                      - "null"
+                  spend:
+                    type: number
+                  share:
+                    type:
+                      - number
+                      - "null"
+                    description: spend / spend_campaigns of the period (the campaign statistics); null above 1 while the sources disagree
+                  orders:
+                    type:
+                      - number
+                      - "null"
+                    description: Orders of the ad report
+                  orders_unpriced_qty:
+                    type: integer
+                    description: Orders of the ad report without a known limit price
+                  orders_unpriced_share:
+                    type:
+                      - number
+                      - "null"
+                    description: orders_unpriced_qty / orders; from 0.02 ad_drr is null
+                  ad_drr:
+                    type:
+                      - number
+                      - "null"
+                    description: spend / orders of the campaign at the limit price; null from orders_unpriced_share 0.02
+                required:
+                  - marketplace
+                  - account_id
+                  - campaign_id
+                  - name
+                  - spend
+                  - share
+                  - orders
+                  - orders_unpriced_qty
+                  - orders_unpriced_share
+                  - ad_drr
+          required:
+            - total
+            - items
+        products:
+          type: object
+          properties:
+            total:
+              type: integer
+              description: Products with ad spend in the period
+            unallocated_spend:
+              type:
+                - number
+                - "null"
+              description: Spend without a product breakdown, RUB; null while the ad report is not loaded
+            items:
+              type: array
+              items:
+                type: object
+                properties:
+                  product_id:
+                    type: integer
+                  marketplace:
+                    type: string
+                    enum:
+                      - wb
+                      - ozon
+                    description: "Marketplace: wb – Wildberries, ozon – Ozon"
+                  title:
+                    type:
+                      - string
+                      - "null"
+                  offer_id:
+                    type:
+                      - string
+                      - "null"
+                  spend:
+                    type: number
+                  share:
+                    type:
+                      - number
+                      - "null"
+                    description: spend / spend of the period (mart, the same snapshot); null above 1 while the sources disagree
+                  orders_qty:
+                    type:
+                      - number
+                      - "null"
+                    description: All ordered units of the product
+                  orders_unpriced_qty:
+                    type: integer
+                    description: Ordered units of the product without a limit price
+                  orders_unpriced_share:
+                    type:
+                      - number
+                      - "null"
+                    description: orders_unpriced_qty / orders_qty; from 0.02 drr is null
+                  drr:
+                    type:
+                      - number
+                      - "null"
+                    description: spend / orders of the product at the limit price; null from orders_unpriced_share 0.02
+                required:
+                  - product_id
+                  - marketplace
+                  - title
+                  - offer_id
+                  - spend
+                  - share
+                  - orders_qty
+                  - orders_unpriced_qty
+                  - orders_unpriced_share
+                  - drr
+          required:
+            - total
+            - unallocated_spend
+            - items
+      required:
+        - total
+        - wb
+        - ozon
+        - daily
+        - campaigns
+        - products
+    AdBlock:
+      type: object
+      properties:
+        metrics:
+          $ref: "#/components/schemas/AdMetrics"
+        previous:
+          anyOf:
+            - $ref: "#/components/schemas/AdMetrics"
+            - type: "null"
+        change:
+          anyOf:
+            - type: object
+              properties:
+                spend:
+                  $ref: "#/components/schemas/Change"
+                spend_campaigns:
+                  $ref: "#/components/schemas/Change"
+                views:
+                  $ref: "#/components/schemas/Change"
+                clicks:
+                  $ref: "#/components/schemas/Change"
+                add_to_cart:
+                  $ref: "#/components/schemas/Change"
+                orders:
+                  $ref: "#/components/schemas/Change"
+                ctr:
+                  $ref: "#/components/schemas/Change"
+                cpc:
+                  $ref: "#/components/schemas/Change"
+                cpm:
+                  $ref: "#/components/schemas/Change"
+                cr:
+                  $ref: "#/components/schemas/Change"
+                cart_rate:
+                  $ref: "#/components/schemas/Change"
+                cost_per_cart:
+                  $ref: "#/components/schemas/Change"
+                cost_per_order:
+                  $ref: "#/components/schemas/Change"
+                orders_sum:
+                  $ref: "#/components/schemas/Change"
+                drr:
+                  $ref: "#/components/schemas/Change"
+                ad_orders_sum:
+                  $ref: "#/components/schemas/Change"
+                ad_drr:
+                  $ref: "#/components/schemas/Change"
+                charged:
+                  $ref: "#/components/schemas/Change"
+              required:
+                - spend
+                - spend_campaigns
+                - views
+                - clicks
+                - add_to_cart
+                - orders
+                - ctr
+                - cpc
+                - cpm
+                - cr
+                - cart_rate
+                - cost_per_cart
+                - cost_per_order
+                - orders_sum
+                - drr
+                - ad_orders_sum
+                - ad_drr
+                - charged
+            - type: "null"
+          description: Change against the previous period; null without comparison or while a period is not fully collected
+        history_from:
+          type:
+            - string
+            - "null"
+          description: First day with collected ad statistics (the latest start of the cabinets)
+        current_partial:
+          type: boolean
+          description: The period starts before history_from, or there are no statistics
+        previous_partial:
+          type: boolean
+          description: "The previous period is not fully collected: no change"
+      required:
+        - metrics
+        - previous
+        - change
+        - history_from
+        - current_partial
+        - previous_partial
+    AdMetrics:
+      type: object
+      properties:
+        spend:
+          type:
+            - number
+            - "null"
+          description: "Ad spend, RUB (mart: statistics and Ozon promotion from accruals); null without data"
+        spend_campaigns:
+          type:
+            - number
+            - "null"
+          description: Spend of the campaign statistics, RUB
+        views:
+          type:
+            - number
+            - "null"
+          description: Impressions
+        clicks:
+          type:
+            - number
+            - "null"
+          description: Clicks
+        add_to_cart:
+          type:
+            - number
+            - "null"
+          description: Carts of the ad report (WB only)
+        add_to_cart_partial:
+          type: boolean
+          description: "Some rows report no carts (Ozon): add_to_cart is the known part"
+        orders:
+          type:
+            - number
+            - "null"
+          description: Orders of the ad report, pcs
+        ctr:
+          type:
+            - number
+            - "null"
+          description: clicks / views
+        cpc:
+          type:
+            - number
+            - "null"
+          description: spend_campaigns / clicks, RUB
+        cpm:
+          type:
+            - number
+            - "null"
+          description: spend_campaigns / views × 1000, RUB
+        cr:
+          type:
+            - number
+            - "null"
+          description: orders / clicks
+        cart_rate:
+          type:
+            - number
+            - "null"
+          description: add_to_cart / clicks of the rows that report carts
+        cost_per_cart:
+          type:
+            - number
+            - "null"
+          description: spend of the rows that report carts / add_to_cart, RUB
+        cost_per_order:
+          type:
+            - number
+            - "null"
+          description: spend_campaigns / orders, RUB
+        orders_sum:
+          type:
+            - number
+            - "null"
+          description: "All orders at the limit price, RUB: base of drr; the known part while orders_unpriced_qty > 0, null while no order has a price"
+        orders_qty:
+          type:
+            - number
+            - "null"
+          description: All ordered units
+        orders_unpriced_qty:
+          type: integer
+          description: Ordered units without a limit price
+        orders_unpriced_share:
+          type:
+            - number
+            - "null"
+          description: orders_unpriced_qty / orders_qty; from 0.02 drr is null
+        drr:
+          type:
+            - number
+            - "null"
+          description: spend / orders_sum (priced orders); null from orders_unpriced_share 0.02
+        ad_orders_sum:
+          type:
+            - number
+            - "null"
+          description: Orders of the ad report at the limit price, RUB; partial while ad_orders_unpriced_qty > 0, null while no order has a price
+        ad_orders_unpriced_qty:
+          type: integer
+          description: Orders of the ad report without a known limit price
+        ad_orders_unpriced_share:
+          type:
+            - number
+            - "null"
+          description: ad_orders_unpriced_qty / orders; from 0.02 ad_drr is null
+        ad_drr:
+          type:
+            - number
+            - "null"
+          description: spend_campaigns / ad_orders_sum (priced orders); null from ad_orders_unpriced_share 0.02
+        charged:
+          type:
+            - number
+            - "null"
+          description: Actual charges of the WB cost history, RUB (informational); null for Ozon and without charges
+      required:
+        - spend
+        - spend_campaigns
+        - views
+        - clicks
+        - add_to_cart
+        - add_to_cart_partial
+        - orders
+        - ctr
+        - cpc
+        - cpm
+        - cr
+        - cart_rate
+        - cost_per_cart
+        - cost_per_order
+        - orders_sum
+        - orders_qty
+        - orders_unpriced_qty
+        - orders_unpriced_share
+        - drr
+        - ad_orders_sum
+        - ad_orders_unpriced_qty
+        - ad_orders_unpriced_share
+        - ad_drr
+        - charged
     CampaignsResponse:
       type: object
       properties:
@@ -1114,22 +2121,39 @@ components:
           type: object
           properties:
             ad_spend:
-              type: number
-              description: Sum of ad_spend in mart (all campaigns, unallocated included)
+              type:
+                - number
+                - "null"
+              description: Sum of ad_spend in mart (all campaigns, unallocated included); null while the ad report is not loaded
             ad_spend_unallocated:
-              type: number
-              description: Spend without a product breakdown
+              type:
+                - number
+                - "null"
+              description: Spend without a product breakdown; null like ad_spend
             orders_sum:
-              type: number
+              type:
+                - number
+                - "null"
+              description: Orders at the seller price; partial while orders_unpriced_qty > 0, null while no order has a price (unknown, not 0)
+            orders_unpriced_qty:
+              type: integer
+              description: Ordered units without a seller price; above 0 – orders_sum is the known part
+            orders_unpriced_share:
+              type:
+                - number
+                - "null"
+              description: orders_unpriced_qty / ordered units; from 0.02 drr is null
             drr:
               type:
                 - number
                 - "null"
-              description: ad_spend / orders_sum of the period
+              description: ad_spend / orders_sum of the period; null from orders_unpriced_share 0.02
           required:
             - ad_spend
             - ad_spend_unallocated
             - orders_sum
+            - orders_unpriced_qty
+            - orders_unpriced_share
             - drr
       required:
         - items
@@ -1205,6 +2229,22 @@ components:
           type:
             - number
             - "null"
+          description: Money of the orders as the ad cabinet reports it, in its own price; informational, not the base of drr
+        orders_sum:
+          type:
+            - number
+            - "null"
+          description: "Base of drr, an estimate at the limit price (предельная цена): orders of the ad report × the limit price of one unit of the product – the average of its priced order lines of the same day, else of the whole period; the known part while orders_unpriced_qty > 0, null while no order has a price"
+        orders_unpriced_qty:
+          type:
+            - integer
+            - "null"
+          description: Orders of the ad report without a known limit price (no product, or no priced order of it on the day and in the period); above 0 – orders_sum is the known part
+        orders_unpriced_share:
+          type:
+            - number
+            - "null"
+          description: orders_unpriced_qty / orders; from 0.02 drr is null
         ctr:
           type:
             - number
@@ -1219,7 +2259,32 @@ components:
           type:
             - number
             - "null"
-          description: spend / orders_amount
+          description: spend / orders_sum (priced orders at the limit price); null from orders_unpriced_share 0.02
+        cpm:
+          type:
+            - number
+            - "null"
+          description: spend / views × 1000, RUB
+        cr:
+          type:
+            - number
+            - "null"
+          description: orders / clicks
+        cart_rate:
+          type:
+            - number
+            - "null"
+          description: add_to_cart / clicks, over the rows that report carts (WB); null for Ozon
+        cost_per_cart:
+          type:
+            - number
+            - "null"
+          description: spend / add_to_cart over the rows that report carts, RUB
+        cost_per_order:
+          type:
+            - number
+            - "null"
+          description: spend / orders, RUB
       required:
         - spend
         - views
@@ -1227,9 +2292,17 @@ components:
         - add_to_cart
         - orders
         - orders_amount
+        - orders_sum
+        - orders_unpriced_qty
+        - orders_unpriced_share
         - ctr
         - cpc
         - drr
+        - cpm
+        - cr
+        - cart_rate
+        - cost_per_cart
+        - cost_per_order
     CampaignResponse:
       type: object
       properties:
@@ -1314,7 +2387,10 @@ components:
             type: object
             properties:
               spend:
-                type: number
+                type:
+                  - number
+                  - "null"
+                description: null on a day not collected yet; 0 – a collected day without spend
               views:
                 type:
                   - number
@@ -1335,6 +2411,22 @@ components:
                 type:
                   - number
                   - "null"
+                description: Money of the orders as the ad cabinet reports it, in its own price; informational, not the base of drr
+              orders_sum:
+                type:
+                  - number
+                  - "null"
+                description: "Base of drr, an estimate at the limit price (предельная цена): orders of the ad report × the limit price of one unit of the product – the average of its priced order lines of the same day, else of the whole period; the known part while orders_unpriced_qty > 0, null while no order has a price"
+              orders_unpriced_qty:
+                type:
+                  - integer
+                  - "null"
+                description: Orders of the ad report without a known limit price (no product, or no priced order of it on the day and in the period); above 0 – orders_sum is the known part
+              orders_unpriced_share:
+                type:
+                  - number
+                  - "null"
+                description: orders_unpriced_qty / orders; from 0.02 drr is null
               ctr:
                 type:
                   - number
@@ -1349,9 +2441,37 @@ components:
                 type:
                   - number
                   - "null"
-                description: spend / orders_amount
+                description: spend / orders_sum (priced orders at the limit price); null from orders_unpriced_share 0.02
+              cpm:
+                type:
+                  - number
+                  - "null"
+                description: spend / views × 1000, RUB
+              cr:
+                type:
+                  - number
+                  - "null"
+                description: orders / clicks
+              cart_rate:
+                type:
+                  - number
+                  - "null"
+                description: add_to_cart / clicks, over the rows that report carts (WB); null for Ozon
+              cost_per_cart:
+                type:
+                  - number
+                  - "null"
+                description: spend / add_to_cart over the rows that report carts, RUB
+              cost_per_order:
+                type:
+                  - number
+                  - "null"
+                description: spend / orders, RUB
               day:
                 type: string
+              collected:
+                type: boolean
+                description: The cabinet has statistics on this day (day >= history_from)
             required:
               - spend
               - views
@@ -1359,10 +2479,79 @@ components:
               - add_to_cart
               - orders
               - orders_amount
+              - orders_sum
+              - orders_unpriced_qty
+              - orders_unpriced_share
               - ctr
               - cpc
               - drr
+              - cpm
+              - cr
+              - cart_rate
+              - cost_per_cart
+              - cost_per_order
               - day
+              - collected
+        history_from:
+          type:
+            - string
+            - "null"
+          description: First day with collected ad statistics of the cabinet
+        current_partial:
+          type: boolean
+          description: The period starts before history_from
+        previous_partial:
+          type: boolean
+          description: "The previous period starts before history_from: no change is computed"
+        change:
+          anyOf:
+            - type: object
+              properties:
+                spend:
+                  $ref: "#/components/schemas/Change"
+                views:
+                  $ref: "#/components/schemas/Change"
+                clicks:
+                  $ref: "#/components/schemas/Change"
+                add_to_cart:
+                  $ref: "#/components/schemas/Change"
+                orders:
+                  $ref: "#/components/schemas/Change"
+                orders_sum:
+                  $ref: "#/components/schemas/Change"
+                ctr:
+                  $ref: "#/components/schemas/Change"
+                cpc:
+                  $ref: "#/components/schemas/Change"
+                cpm:
+                  $ref: "#/components/schemas/Change"
+                cr:
+                  $ref: "#/components/schemas/Change"
+                cart_rate:
+                  $ref: "#/components/schemas/Change"
+                cost_per_cart:
+                  $ref: "#/components/schemas/Change"
+                cost_per_order:
+                  $ref: "#/components/schemas/Change"
+                drr:
+                  $ref: "#/components/schemas/Change"
+              required:
+                - spend
+                - views
+                - clicks
+                - add_to_cart
+                - orders
+                - orders_sum
+                - ctr
+                - cpc
+                - cpm
+                - cr
+                - cart_rate
+                - cost_per_cart
+                - cost_per_order
+                - drr
+            - type: "null"
+          description: Change against the previous period; null without comparison or when a period is not covered by the collected history
         products:
           type: array
           items:
@@ -1390,6 +2579,22 @@ components:
                 type:
                   - number
                   - "null"
+                description: Money of the orders as the ad cabinet reports it, in its own price; informational, not the base of drr
+              orders_sum:
+                type:
+                  - number
+                  - "null"
+                description: "Base of drr, an estimate at the limit price (предельная цена): orders of the ad report × the limit price of one unit of the product – the average of its priced order lines of the same day, else of the whole period; the known part while orders_unpriced_qty > 0, null while no order has a price"
+              orders_unpriced_qty:
+                type:
+                  - integer
+                  - "null"
+                description: Orders of the ad report without a known limit price (no product, or no priced order of it on the day and in the period); above 0 – orders_sum is the known part
+              orders_unpriced_share:
+                type:
+                  - number
+                  - "null"
+                description: orders_unpriced_qty / orders; from 0.02 drr is null
               ctr:
                 type:
                   - number
@@ -1404,7 +2609,32 @@ components:
                 type:
                   - number
                   - "null"
-                description: spend / orders_amount
+                description: spend / orders_sum (priced orders at the limit price); null from orders_unpriced_share 0.02
+              cpm:
+                type:
+                  - number
+                  - "null"
+                description: spend / views × 1000, RUB
+              cr:
+                type:
+                  - number
+                  - "null"
+                description: orders / clicks
+              cart_rate:
+                type:
+                  - number
+                  - "null"
+                description: add_to_cart / clicks, over the rows that report carts (WB); null for Ozon
+              cost_per_cart:
+                type:
+                  - number
+                  - "null"
+                description: spend / add_to_cart over the rows that report carts, RUB
+              cost_per_order:
+                type:
+                  - number
+                  - "null"
+                description: spend / orders, RUB
               product_id:
                 type:
                   - integer
@@ -1421,9 +2651,17 @@ components:
               - add_to_cart
               - orders
               - orders_amount
+              - orders_sum
+              - orders_unpriced_qty
+              - orders_unpriced_share
               - ctr
               - cpc
               - drr
+              - cpm
+              - cr
+              - cart_rate
+              - cost_per_cart
+              - cost_per_order
               - product_id
               - title
       required:
@@ -1431,6 +2669,10 @@ components:
         - stats
         - previous
         - daily
+        - history_from
+        - current_partial
+        - previous_partial
+        - change
         - products
     StocksResponse:
       type: object
@@ -1502,12 +2744,16 @@ components:
                 type: integer
               out_of_stock_with_demand:
                 type: integer
+              snapshot_at:
+                type: string
+                description: "When the stock of the marketplace was read last (ISO 8601): the older of the two kinds of warehouses that have goods"
             required:
               - marketplace
               - products
               - available
               - low
               - out_of_stock_with_demand
+              - snapshot_at
       required:
         - demand_window
         - items
@@ -1534,10 +2780,12 @@ components:
             - "null"
         snapshot_date:
           type: string
+          description: Day of the snapshot; of the older one when the two kinds of warehouses with goods stand at different days
         snapshot_at:
           type: string
         available:
           type: integer
+          description: Units to sell on all warehouses, the marketplace's and the seller's own
         in_way_to_client:
           type: integer
         in_way_from_client:
@@ -1579,6 +2827,9 @@ components:
       properties:
         warehouse:
           type: string
+        seller_warehouse:
+          type: boolean
+          description: "true: a warehouse of the seller (FBS, goods at the seller's own place); false: a warehouse of the marketplace"
         available:
           type: integer
         in_way_to_client:
@@ -1591,6 +2842,7 @@ components:
             - "null"
       required:
         - warehouse
+        - seller_warehouse
         - available
         - in_way_to_client
         - in_way_from_client
@@ -1902,6 +3154,67 @@ components:
         - checked_at
         - days_left
         - warning
+    WhoamiResponse:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            auth:
+              type: string
+              enum:
+                - key
+                - session
+            token_id:
+              type:
+                - string
+                - "null"
+              description: Key id (app.api_key); null for a web session
+            name:
+              type:
+                - string
+                - "null"
+              description: "Key name: the device name for a CLI or agent login"
+            kind:
+              type:
+                - string
+                - "null"
+              enum:
+                - manual
+                - device
+                - null
+              description: manual – «Ключи API» screen, device – login by link and code
+            scope:
+              type: string
+              enum:
+                - read
+              description: Only read access exists
+            email:
+              type:
+                - string
+                - "null"
+            created_at:
+              type:
+                - string
+                - "null"
+            expires_at:
+              type:
+                - string
+                - "null"
+          required:
+            - auth
+            - token_id
+            - name
+            - kind
+            - scope
+            - email
+            - created_at
+            - expires_at
+        generated_at:
+          type: string
+      required:
+        - data
+        - generated_at
     MetricsResponse:
       type: object
       properties:
@@ -1978,15 +3291,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -2082,15 +3397,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -2138,11 +3455,16 @@ paths:
               enum:
                 - orders_qty
                 - orders_sum
+                - orders_unpriced_qty
+                - orders_unpriced_share
                 - cancels_qty
                 - buyouts_qty
                 - buyouts_sum
+                - buyouts_unpriced_qty
+                - buyouts_unpriced_share
                 - returns_qty
                 - returns_sum
+                - returns_unpriced_qty
                 - views
                 - add_to_cart
                 - ad_spend
@@ -2163,7 +3485,7 @@ paths:
                 - buyout_rate
                 - avg_check
             minItems: 1
-            maxItems: 26
+            maxItems: 31
             default:
               - orders_sum
               - buyouts_sum
@@ -2243,15 +3565,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -2326,11 +3650,16 @@ paths:
             enum:
               - orders_qty
               - orders_sum
+              - orders_unpriced_qty
+              - orders_unpriced_share
               - cancels_qty
               - buyouts_qty
               - buyouts_sum
+              - buyouts_unpriced_qty
+              - buyouts_unpriced_share
               - returns_qty
               - returns_sum
+              - returns_unpriced_qty
               - buyout_rate
               - views
               - add_to_cart
@@ -2422,15 +3751,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -2541,15 +3872,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -2597,11 +3930,16 @@ paths:
               enum:
                 - orders_qty
                 - orders_sum
+                - orders_unpriced_qty
+                - orders_unpriced_share
                 - cancels_qty
                 - buyouts_qty
                 - buyouts_sum
+                - buyouts_unpriced_qty
+                - buyouts_unpriced_share
                 - returns_qty
                 - returns_sum
+                - returns_unpriced_qty
                 - views
                 - add_to_cart
                 - ad_spend
@@ -2622,7 +3960,7 @@ paths:
                 - buyout_rate
                 - avg_check
             minItems: 1
-            maxItems: 26
+            maxItems: 31
             default:
               - orders_sum
               - buyouts_sum
@@ -2681,6 +4019,122 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/ads/overview:
+    get:
+      tags:
+        - ads
+      summary: "Ads dashboard: every metric, by day, rankings"
+      description: Spend, DRR, views, clicks, CTR, CPC, CPM, orders, carts, CR and costs per marketplace and in total, change against the previous complete period, series by day, top campaigns and products by spend. Missing bases are flagged.
+      security:
+        - bearerAuth: []
+      parameters:
+        - schema:
+            type: string
+            enum:
+              - week
+              - 30d
+              - 90d
+              - day
+              - today
+              - month
+              - custom
+            default: week
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
+          required: false
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
+          name: period
+          in: query
+        - schema:
+            type: string
+            pattern: ^20\d{2}-\d{2}-\d{2}$
+            description: First day, only with period=custom (YYYY-MM-DD)
+            example: 2026-11-20
+          required: false
+          description: First day, only with period=custom (YYYY-MM-DD)
+          name: from
+          in: query
+        - schema:
+            type: string
+            pattern: ^20\d{2}-\d{2}-\d{2}$
+            description: Last day, only with period=custom (YYYY-MM-DD)
+            example: 2026-11-20
+          required: false
+          description: Last day, only with period=custom (YYYY-MM-DD)
+          name: to
+          in: query
+        - schema:
+            type: boolean
+            default: true
+            description: Add the previous period of the same length
+          required: false
+          description: Add the previous period of the same length
+          name: compare
+          in: query
+        - schema:
+            type: string
+            enum:
+              - all
+              - wb
+              - ozon
+            default: all
+            description: all – both marketplaces, wb – Wildberries, ozon – Ozon
+          required: false
+          description: all – both marketplaces, wb – Wildberries, ozon – Ozon
+          name: marketplace
+          in: query
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+            description: Rows of each ranking, 1..50
+          required: false
+          description: Rows of each ranking, 1..50
+          name: top
+          in: query
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdsOverviewResponse"
+        "400":
+          description: Invalid parameters (code invalid_params)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: No key, unknown, revoked or expired key (code unauthorized)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "405":
+          description: Any method other than GET (code method_not_allowed); see Allow
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Over 60 requests a minute for the key (rate_limited) or 10 failed authorisations a minute from the address (too_many_failed_auth); see Retry-After
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: Internal error, no details (code internal)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: The query hit the 5 s database limit (code timeout)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/ads/campaigns:
     get:
       tags:
@@ -2693,15 +4147,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -2847,15 +4303,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -3068,15 +4526,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -3172,15 +4632,17 @@ paths:
         - schema:
             type: string
             enum:
+              - week
+              - 30d
+              - 90d
               - day
               - today
-              - week
               - month
               - custom
             default: week
-            description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+            description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           required: false
-          description: day – yesterday (last full day, Moscow); today – today so far; week – 7 full days ending yesterday; month – 30 full days ending yesterday; custom – from..to
+          description: week, 30d, 90d – 7, 30, 90 full days ending yesterday (Moscow); custom – from..to; also day (yesterday), today, month (= 30d)
           name: period
           in: query
         - schema:
@@ -3317,6 +4779,51 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SyncStatusResponse"
+        "401":
+          description: No key, unknown, revoked or expired key (code unauthorized)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "405":
+          description: Any method other than GET (code method_not_allowed); see Allow
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Over 60 requests a minute for the key (rate_limited) or 10 failed authorisations a minute from the address (too_many_failed_auth); see Retry-After
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: Internal error, no details (code internal)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: The query hit the 5 s database limit (code timeout)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/whoami:
+    get:
+      tags:
+        - system
+      summary: Who is calling
+      description: "The key of the request: name (the device for a CLI or agent login), kind manual or device, scope, owner, expiry. Used by `mpdash whoami`."
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WhoamiResponse"
         "401":
           description: No key, unknown, revoked or expired key (code unauthorized)
           content:
