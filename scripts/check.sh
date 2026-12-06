@@ -6,15 +6,22 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
 failures=0
-# Every step's wall time is kept and listed at the end (slowest first): a slow run shows where.
-step_name="" step_began=$SECONDS timings=()
+# Wall time is kept per step and per check (a check ends with its pass/fail line; its time is what
+# passed since the previous line) and listed at the end, slowest first: a slow run shows where.
+step_name="" step_began=$SECONDS mark=$SECONDS timings=() slow_checks=()
 end_step() {
   if [ -n "$step_name" ]; then timings+=("$((SECONDS - step_began))s  $step_name"); fi
   step_name=""
 }
-step() { end_step; step_name="$*"; step_began=$SECONDS; echo; echo "== $*"; }
-pass() { echo "PASS: $*"; }
-fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
+step() { end_step; step_name="$*"; step_began=$SECONDS; mark=$SECONDS; echo; echo "== $*"; }
+took_s=0
+took() {  # took LABEL – sets took_s to the seconds since the previous result line; 10 s or more is listed at the end
+  took_s=$((SECONDS - mark))
+  mark=$SECONDS
+  if [ "$took_s" -ge 10 ]; then slow_checks+=("${took_s}s  $1"); fi
+}
+pass() { took "$*"; echo "PASS: $* (${took_s}s)"; }
+fail() { took "$*"; echo "FAIL: $* (${took_s}s)"; failures=$((failures + 1)); }
 skip() { echo "SKIP: $*"; }
 
 shell_files=()
@@ -376,6 +383,10 @@ end_step
 echo
 echo "== time per step, slowest first (total ${SECONDS}s)"
 printf '%s\n' "${timings[@]}" | sort -rn | head -12 || true
+if [ "${#slow_checks[@]}" -gt 0 ]; then
+  echo "== checks of 10 s or more, slowest first"
+  printf '%s\n' "${slow_checks[@]}" | sort -rn | head -20 || true
+fi
 echo
 if [ "$failures" -eq 0 ]; then
   echo "check.sh: PASS"
