@@ -3,12 +3,29 @@
 # over plain HTTP on a random port, the upstreams (api-gw, web, api) are stub sites that
 # answer with their own name. Checks what is blocked (404) and where the rest goes.
 #
-# Usage: deploy/tests/test-caddy-routes.sh       (skips if caddy is not installed)
+# The routes use {client_ip} (Caddy >= 2.7) and are routed on Caddy 2.11: on the packaged
+# 2.6.2 the placeholder stays literal, the logs are not filtered and a repeated grant_type
+# gets through. So the test stops on any other minor version instead of reporting those as
+# route defects.
+#
+# Usage: [MPDASH_CADDY_BIN=/path/caddy] deploy/tests/test-caddy-routes.sh
+#   check.sh passes the pinned release (deploy/shared/tests/caddy-pinned.sh 2.11.9). Without
+#   MPDASH_CADDY_BIN the caddy in PATH is used (skipped if there is none).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 snippet="${CADDY_SNIPPET:-$here/../caddy/mpdash.caddy}"
-command -v caddy >/dev/null 2>&1 || { echo "SKIP: caddy not installed"; exit 0; }
+caddy="${MPDASH_CADDY_BIN:-caddy}"
+required_minor="2.11"
+if ! command -v "$caddy" >/dev/null 2>&1; then
+  if [ -n "${MPDASH_CADDY_BIN:-}" ]; then echo "FAIL: MPDASH_CADDY_BIN=$caddy is not an executable caddy"; exit 1; fi
+  echo "SKIP: caddy not installed"; exit 0
+fi
+found="$("$caddy" version | cut -d' ' -f1)"
+case "$found" in
+  "v$required_minor".*) echo "caddy: $found" ;;
+  *) echo "FAIL: needs Caddy $required_minor.x, found $found ($caddy) – deploy/shared/tests/caddy-pinned.sh 2.11.9 downloads the pinned release"; exit 1 ;;
+esac
 command -v curl >/dev/null 2>&1 || { echo "SKIP: curl not installed"; exit 0; }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/mpdash-caddytest.XXXXXX")"
@@ -41,7 +58,7 @@ trap cleanup EXIT
 grep -vE '^[[:space:]]*#' "$tmp/Caddyfile" | grep -qE "127\.0\.0\.1:18|/srv/mpdash-gw" && { echo "FAIL: an upstream was not rewritten"; exit 1; }
 
 XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tmp/config" \
-  caddy run --config "$tmp/Caddyfile" --adapter caddyfile >"$tmp/caddy.log" 2>&1 &
+  "$caddy" run --config "$tmp/Caddyfile" --adapter caddyfile >"$tmp/caddy.log" 2>&1 &
 caddy_pid=$!
 for _ in $(seq 1 50); do
   curl -s -o /dev/null --unix-socket "$gw_sock" http://localhost/ && break
@@ -190,7 +207,7 @@ down_port=$((base + 5))
       -e "s|unix//srv/mpdash-gw/gw.sock|unix/${tmp}/missing.sock|g" "$snippet"
 } >"$tmp/Caddyfile.down"
 XDG_DATA_HOME="$tmp/data-down" XDG_CONFIG_HOME="$tmp/config-down" \
-  caddy run --config "$tmp/Caddyfile.down" --adapter caddyfile >"$tmp/caddy-down.log" 2>&1 &
+  "$caddy" run --config "$tmp/Caddyfile.down" --adapter caddyfile >"$tmp/caddy-down.log" 2>&1 &
 down_pid=$!
 for _ in $(seq 1 50); do
   curl -s -o /dev/null -H "Host: $app" "http://127.0.0.1:${down_port}/" && break
