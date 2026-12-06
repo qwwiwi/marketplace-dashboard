@@ -16,7 +16,12 @@ bad() { echo "FAIL - $*"; failures=$((failures + 1)); }
 
 fake_caddy() {  # fake_caddy VERSION_LINE – path of a stub that prints it for `version`
   local p="$tmp/caddy-$RANDOM"
-  printf '#!/usr/bin/env bash\n[ "${1:-}" = version ] && echo "%s" && exit 0\necho "unexpected call: $*" >&2\nexit 99\n' "$1" >"$p"
+  {
+    echo '#!/usr/bin/env bash'
+    echo "if [ \"\${1:-}\" = version ]; then echo '$1'; exit 0; fi"
+    echo 'echo "unexpected call: $*" >&2'
+    echo 'exit 99'
+  } >"$p"
   chmod 755 "$p"
   printf '%s\n' "$p"
 }
