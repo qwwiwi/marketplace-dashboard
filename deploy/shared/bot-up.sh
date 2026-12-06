@@ -25,7 +25,7 @@ foreign="$(foreign_resources)"
 pending="$(marketplaces_pending)"
 [ -z "$pending" ] || die "$pending. Nothing changed"
 token="$MPDASH_SECRETS_DIR/telegram-bot.token"
-[ -s "$token" ] && [ ! -L "$token" ] || die "$token is missing, empty or a symlink – nothing changed"
+if ! { [ -s "$token" ] && [ ! -L "$token" ]; }; then die "$token is missing, empty or a symlink – nothing changed"; fi
 host_lock
 conflict="$(bot_token_conflict)"
 [ -z "$conflict" ] || die "$conflict – nothing changed"

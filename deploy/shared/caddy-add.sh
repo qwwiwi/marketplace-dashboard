@@ -49,8 +49,8 @@ esac
 
 [ "$(id -u)" = "0" ] || die "run as root"
 [ -f "$MPDASH_CADDY_SITE_SRC" ] || die "missing $MPDASH_CADDY_SITE_SRC"
-[ -f "$MPDASH_CADDYFILE" ] && [ ! -L "$MPDASH_CADDYFILE" ] || die "$MPDASH_CADDYFILE missing or a symlink"
-[ -d "$MPDASH_STATE_DIR" ] && [ ! -L "$MPDASH_STATE_DIR" ] || die "$MPDASH_STATE_DIR missing – run up.sh first"
+if ! { [ -f "$MPDASH_CADDYFILE" ] && [ ! -L "$MPDASH_CADDYFILE" ]; }; then die "$MPDASH_CADDYFILE missing or a symlink"; fi
+if ! { [ -d "$MPDASH_STATE_DIR" ] && [ ! -L "$MPDASH_STATE_DIR" ]; }; then die "$MPDASH_STATE_DIR missing – run up.sh first"; fi
 take_lock
 take_caddy_lock
 for p in "$MPDASH_CADDY_SITES_DIR" "$MPDASH_CADDY_TARGET" "$MPDASH_CADDY_SECRET"; do

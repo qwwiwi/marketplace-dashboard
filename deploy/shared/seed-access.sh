@@ -23,9 +23,9 @@ cmd="${1:-}"
 shift
 case "$cmd" in
   allowed-user)
-    [ $# -ge 2 ] && [ $# -le 3 ] || usage
+    if ! { [ $# -ge 2 ] && [ $# -le 3 ]; }; then usage; fi
     email="$1" role="$2" uid="${3:-}"
-    [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] && [ "${#email}" -le 254 ] || die "bad email"
+    if ! { [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] && [ "${#email}" -le 254 ]; }; then die "bad email"; fi
     [[ "$role" =~ ^(owner|seller)$ ]] || die "role must be owner or seller"
     [ -z "$uid" ] || [[ "$uid" =~ $uuid_re ]] || die "AUTH_USER_UUID must be a lowercase UUID"
     psql_admin -v email="$email" -v role="$role" -v uid="$uid" <<'SQL'

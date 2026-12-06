@@ -37,7 +37,7 @@ sha256_of() {
 # a root-owned 600 file. A value still holding a placeholder stops the script.
 load_config() {
   local f="${MPDASH_M1_CONFIG:-$MPDASH_M1_DIR/config.env}"
-  [ -f "$f" ] && [ ! -L "$f" ] || stop "config $f missing (copy deploy/root/config.env.example, fill in the owner's decisions)"
+  if ! { [ -f "$f" ] && [ ! -L "$f" ]; }; then stop "config $f missing (copy deploy/root/config.env.example, fill in the owner's decisions)"; fi
   [ "$(stat -c '%u %a' -- "$f" 2>/dev/null || stat -f '%u %Lp' -- "$f")" = "${MPDASH_ROOT_UID:-0} 600" ] || stop "config $f must be root's, mode 600"
   if grep -q 'PLACEHOLDER' "$f"; then stop "config $f still has placeholders: $(grep -c PLACEHOLDER "$f")"; fi
   # shellcheck disable=SC1090
@@ -58,7 +58,7 @@ absent() { if [ -e "$1" ] || [ -L "$1" ]; then stop "$1 already exists – not o
 new_file() {
   local src="$1" dest="$2" mode="$3" dir tmp
   dir="$(dirname -- "$dest")"
-  [ -d "$dir" ] && [ ! -L "$dir" ] || stop "$dir is not a plain directory"
+  if ! { [ -d "$dir" ] && [ ! -L "$dir" ]; }; then stop "$dir is not a plain directory"; fi
   absent "$dest"
   tmp="$(mktemp "$dir/.mpdash-new.XXXXXX")"
   cat -- "$src" >"$tmp"

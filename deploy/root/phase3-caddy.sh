@@ -52,7 +52,7 @@ do_check() {
   install -d -m 700 -- "$work"
   # 1. Admin endpoint: a unix socket of root or caddy, not writable by others, answering.
   local s="$MPDASH_CADDY_ADMIN_SOCK" meta
-  [ -S "$s" ] && [ ! -L "$s" ] || stop "admin endpoint $s is not a unix socket – with admin off or on TCP there is no safe reload"
+  if ! { [ -S "$s" ] && [ ! -L "$s" ]; }; then stop "admin endpoint $s is not a unix socket – with admin off or on TCP there is no safe reload"; fi
   meta="$(stat -c '%U %a' -- "$s")"
   if ! [[ "$meta" =~ ^(root|$MPDASH_CADDY_USER)\ [0-7]?[0-7][0-7][0-7]$ ]] || (( (8#${meta##* } & 8#002) != 0 )); then
     stop "admin socket $s: '$meta' – must belong to root or $MPDASH_CADDY_USER and not be writable by others"
@@ -69,8 +69,8 @@ do_check() {
   # 2. ExecReload of the unit: `caddy reload` (no kill, no restart) on that endpoint.
   local er
   er="$(systemctl show caddy -p ExecReload --value)"
-  [[ "$er" == *"caddy reload"* ]] && [[ "$er" == *"--config $caddyfile"* ]] \
-    && [[ "$er" != *kill* ]] && [[ "$er" != *restart* ]] || stop "ExecReload of caddy.service is not 'caddy reload --config $caddyfile': $er"
+  if ! { [[ "$er" == *"caddy reload"* ]] && [[ "$er" == *"--config $caddyfile"* ]] \
+    && [[ "$er" != *kill* ]] && [[ "$er" != *restart* ]]; }; then stop "ExecReload of caddy.service is not 'caddy reload --config $caddyfile': $er"; fi
   if [[ "$er" == *--address* ]] && [[ "$er" != *"--address unix/$s"* ]] && [[ "$er" != *"--address unix//${s#/}"* ]]; then
     stop "ExecReload uses another admin address: $er"
   fi

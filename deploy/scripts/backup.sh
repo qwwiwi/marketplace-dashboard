@@ -39,7 +39,7 @@ ts="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$MPDASH_BACKUP_DIR/mpdash-$ts.dump"
 partial="$out.partial"
 enc_partial="$out.age.partial"
-[ ! -e "$out" ] && [ ! -e "$out.age" ] || die "backup $out already exists"
+if ! { [ ! -e "$out" ] && [ ! -e "$out.age" ]; }; then die "backup $out already exists"; fi
 trap 'rm -f "$partial" "$enc_partial"' EXIT
 
 # Disk shared with the neighbour: the new dump (estimated by the newest one, twice while it
