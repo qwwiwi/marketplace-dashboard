@@ -143,21 +143,26 @@ if [ "$upstream_ok" -eq 1 ] && [ "$n_vendored" -gt 0 ]; then pass "$n_vendored v
 [ "$n_vendored" -gt 0 ] || fail "no vendored files listed in UPSTREAM.md"
 
 step "caddy"
-if command -v caddy >/dev/null 2>&1; then
-  if caddy adapt --config deploy/caddy/mpdash.caddy --adapter caddyfile >/dev/null 2>&1; then
-    pass "caddy adapt"
+# deploy/caddy/mpdash.caddy uses {client_ip} (Caddy >= 2.7) and is adapted and routed on Caddy 2.11.9
+# (official release, pinned sha256, cached by deploy/shared/tests/caddy-pinned.sh), never on the caddy
+# that happens to be installed: the packaged 2.6.2 fails these checks for reasons that are not route defects.
+if caddy211="$(deploy/shared/tests/caddy-pinned.sh 2.11.9)"; then
+  if "$caddy211" adapt --config deploy/caddy/mpdash.caddy --adapter caddyfile >/dev/null 2>&1; then
+    pass "caddy 2.11.9 adapt"
   else
-    fail "caddy adapt"
+    fail "caddy 2.11.9 adapt"
   fi
-  if caddy fmt deploy/caddy/mpdash.caddy | diff -q deploy/caddy/mpdash.caddy - >/dev/null; then
-    pass "caddy fmt"
+  if "$caddy211" fmt deploy/caddy/mpdash.caddy | diff -q deploy/caddy/mpdash.caddy - >/dev/null; then
+    pass "caddy 2.11.9 fmt"
   else
     fail "caddy fmt (run: caddy fmt --overwrite deploy/caddy/mpdash.caddy)"
   fi
-  if deploy/tests/test-caddy-routes.sh; then pass "caddy routes"; else fail "caddy routes"; fi
+  if MPDASH_CADDY_BIN="$caddy211" deploy/tests/test-caddy-routes.sh; then pass "caddy routes (caddy 2.11.9)"; else fail "caddy routes (caddy 2.11.9)"; fi
 else
-  skip "caddy not installed"
+  fail "pinned Caddy 2.11.9 not available (deploy/shared/tests/caddy-pinned.sh 2.11.9) – deploy/caddy/mpdash.caddy untested on the version it is written for"
+  caddy211=""
 fi
+if deploy/tests/test-caddy-version-guard.sh; then pass "test-caddy-version-guard (the route test refuses another Caddy version)"; else fail "test-caddy-version-guard"; fi
 
 step "shared-host variant deploy/shared: compose rules, scripts on a fake host, Caddy routes"
 if deploy/shared/tests/test-compose-static.sh; then pass "test-compose-static"; else fail "test-compose-static"; fi
@@ -222,7 +227,12 @@ step "docker guard and restore drill container (fake docker CLI)"
 if deploy/tests/test-docker-scripts.sh; then pass "test-docker-scripts"; else fail "test-docker-scripts"; fi
 
 step "root scripts: gateway socket publication, phase scripts (fake root)"
-if deploy/tests/test-root-scripts.sh; then pass "test-root-scripts"; else fail "test-root-scripts"; fi
+# phase3-caddy.sh is checked against a live Caddy 2.11 (admin endpoint answers), so the test gets the pinned one.
+if [ -n "$caddy211" ]; then
+  if PATH="$(dirname "$caddy211"):$PATH" deploy/tests/test-root-scripts.sh; then pass "test-root-scripts (caddy 2.11.9)"; else fail "test-root-scripts"; fi
+else
+  fail "test-root-scripts: pinned Caddy 2.11.9 not available"
+fi
 
 step "deploy plan: root procedure invariants"
 if deploy/tests/test-deploy-doc.sh; then pass "test-deploy-doc"; else fail "test-deploy-doc"; fi
