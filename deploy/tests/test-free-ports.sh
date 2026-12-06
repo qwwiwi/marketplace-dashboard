@@ -62,6 +62,19 @@ done
 got="$(MPDASH_TEST_PORT_BASE=$base free_port_base 4)"
 if [ "$got" = "$base" ]; then ok "a free block is taken as asked"; else bad "a free block was not taken as asked: '$got'"; fi
 
+# The route test starts a second Caddy (F6, socket gone) on the port after its fifth; the block it
+# asks the picker for must cover every port it binds. Hold only that sixth port of the first
+# candidate block: the route test must move to another block and still pass, not fail on a bind.
+if caddy211="$("$deploy_dir/shared/tests/caddy-pinned.sh" 2.11.9 2>/dev/null)" && command -v curl >/dev/null 2>&1; then
+  hold listen $((base + 5))
+  rc=0
+  out="$(MPDASH_TEST_PORT_BASE=$base MPDASH_CADDY_BIN="$caddy211" "$here/test-caddy-routes.sh" 2>&1)" || rc=$?
+  release
+  if [ "$rc" -eq 0 ]; then ok "route test: only base+5 of the first block held -> another block, test passes"; else bad "route test failed with only base+5 held (rc=$rc): $(tail -4 <<<"$out")"; fi
+else
+  bad "pinned Caddy 2.11.9 (deploy/shared/tests/caddy-pinned.sh 2.11.9) or curl not available: the route test's second listener port is not checked"
+fi
+
 # The default pick stays below every ephemeral range and above the well-known ports.
 out_of_range=""
 for _ in $(seq 1 40); do
