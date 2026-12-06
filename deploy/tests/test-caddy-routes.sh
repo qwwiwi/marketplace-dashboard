@@ -37,7 +37,9 @@ command -v curl >/dev/null 2>&1 || { echo "SKIP: curl not installed"; exit 0; }
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/mpdash-caddytest.XXXXXX")"
 # shellcheck source=lib-free-ports.sh
 source "$here/lib-free-ports.sh"
-base="$(free_port_base 4)"
+# The block covers every port the test binds: site, web and api (base, base+2, base+3) and the
+# second Caddy of F6 on base+5 (test-free-ports.sh holds only that port to check it).
+base="$(free_port_base 6)"
 site_port=$base web_port=$((base + 2)) api_port=$((base + 3))
 # api-gw is reached only over its unix socket (deploy/compose.yml); the stub listens on one.
 gw_sock="$tmp/gw.sock"
