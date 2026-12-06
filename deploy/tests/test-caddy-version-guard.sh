@@ -70,5 +70,22 @@ case "$out" in
 esac
 if [ "$rc" -eq 0 ]; then ok "no MPDASH_CADDY_BIN: the shared-host route test passes next to a foreign caddy"; else bad "no MPDASH_CADDY_BIN: the shared-host route test failed (rc=$rc)"; fi
 
+# MPDASH_CADDY_BIN may have any file name (e.g. caddy-2.11.9). The root-scripts test must run
+# exactly that file and give the scripts under test a `caddy` that leads to it, even when a
+# foreign `caddy` (the decoy above: v2.6.2, exits 99 on anything but `version`) is in PATH.
+if pinned211="$("$here/../shared/tests/caddy-pinned.sh" 2.11.9 2>/dev/null)"; then
+  mkdir -p "$tmp/override"
+  ln -s "$pinned211" "$tmp/override/caddy-2.11.9"
+  rc=0
+  out="$(PATH="$tmp/decoy:$PATH" MPDASH_CADDY_BIN="$tmp/override/caddy-2.11.9" "$here/test-root-scripts.sh" 2>&1)" || rc=$?
+  case "$out" in
+    *"caddy: v2.11."*"($tmp/override/caddy-2.11.9)"*) ok "an override named caddy-2.11.9: the root-scripts test ran exactly that file" ;;
+    *) bad "an override named caddy-2.11.9 was not used by the root-scripts test (rc=$rc): $(grep -m3 -E 'caddy:|FAIL' <<<"$out")" ;;
+  esac
+  if [ "$rc" -eq 0 ]; then ok "an override named caddy-2.11.9 with a foreign caddy in PATH: the root-scripts test passes"; else bad "root-scripts test failed with the override (rc=$rc): $(grep -m3 FAIL <<<"$out")"; fi
+else
+  bad "pinned Caddy 2.11.9 not available: the override-name case cannot run"
+fi
+
 echo "---"
 if [ "$failures" -eq 0 ]; then echo "test-caddy-version-guard: PASS"; else echo "test-caddy-version-guard: FAIL ($failures)"; exit 1; fi

@@ -277,17 +277,23 @@ if rollback env FAKE_PGREP=0; then bad "RB4 root rollback ran while the user's D
 fi
 
 # --- phase3-caddy.sh check / caddy-config-diff.py with a real Caddy ------------
-# The live Caddy is the pinned 2.11.9 (MPDASH_CADDY_BIN, else fetched into MPDASH_TOOLS_CACHE), put
-# first in PATH for the scripts under test; the caddy of the host is never used.
+# The live Caddy is the pinned 2.11.9 (MPDASH_CADDY_BIN, else fetched into MPDASH_TOOLS_CACHE). The
+# test runs that exact file by its absolute path (an override may have any name, e.g. caddy-2.11.9).
+# The scripts under test call a bare `caddy`: they get a test-local `caddy` shim that execs the
+# same file, first in PATH; the caddy of the host is never used.
 if [ -n "${MPDASH_CADDY_BIN:-}" ]; then
   caddy_pinned="$MPDASH_CADDY_BIN"
-  [ -x "$caddy_pinned" ] || { echo "FAIL: MPDASH_CADDY_BIN=$caddy_pinned is not an executable caddy"; exit 1; }
+  { [ -x "$caddy_pinned" ] && [ -f "$caddy_pinned" ]; } || { echo "FAIL: MPDASH_CADDY_BIN=$caddy_pinned is not an executable caddy"; exit 1; }
 else
   caddy_pinned="$("$here/../shared/tests/caddy-pinned.sh" 2.11.9)" \
     || { echo "FAIL: pinned Caddy 2.11.9 not available (deploy/shared/tests/caddy-pinned.sh 2.11.9) – no fallback to the caddy in PATH"; exit 1; }
 fi
-PATH="$(dirname "$caddy_pinned"):$PATH"
-echo "caddy: $(caddy version | cut -d' ' -f1) ($(command -v caddy))"
+caddy_pinned="$(cd "$(dirname "$caddy_pinned")" && pwd)/$(basename "$caddy_pinned")"
+mkdir -p "$tmp/caddy-shim"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$caddy_pinned" >"$tmp/caddy-shim/caddy"
+chmod 755 "$tmp/caddy-shim/caddy"
+PATH="$tmp/caddy-shim:$PATH"
+echo "caddy: $("$caddy_pinned" version | cut -d' ' -f1) ($caddy_pinned)"
 if command -v curl >/dev/null 2>&1; then
   c="$tmp/c"
   mkdir -p "$c/etc/sites" "$c/m1/stage" "$c/bin"
@@ -301,7 +307,7 @@ if command -v curl >/dev/null 2>&1; then
   nb_port="$(free_port_base 1)"
   # "neighbour" Caddy: admin only on a unix socket, one site of its own.
   printf '{\n\tadmin unix/%s\n\tauto_https off\n}\n\nhttp://nb.example.invalid:%s {\n\trespond "nb" 200\n}\n' "$c/a.sock" "$nb_port" >"$c/etc/Caddyfile"
-  XDG_DATA_HOME="$c/data" XDG_CONFIG_HOME="$c/config" caddy run --config "$c/etc/Caddyfile" --adapter caddyfile >"$c/caddy.log" 2>&1 &
+  XDG_DATA_HOME="$c/data" XDG_CONFIG_HOME="$c/config" "$caddy_pinned" run --config "$c/etc/Caddyfile" --adapter caddyfile >"$c/caddy.log" 2>&1 &
   caddy_pid=$!
   for _ in $(seq 1 50); do [ -S "$c/a.sock" ] && break; sleep 0.1; done
   er="{ path=/usr/bin/caddy ; argv[]=/usr/bin/caddy reload --config $c/etc/Caddyfile --force ; ignore_errors=no }"
@@ -341,7 +347,7 @@ if command -v curl >/dev/null 2>&1; then
   cp "$c/m1/stage/mpdash.caddy" "$c/mpdash.caddy"
   { cat "$c/nb.Caddyfile"; printf '\nimport mpdash.caddy\n'; } >"$c/add.Caddyfile"
   { sed 's/respond "nb" 200/respond "nb" 201/' "$c/nb.Caddyfile"; printf '\nimport mpdash.caddy\n'; } >"$c/chg.Caddyfile"
-  for f in nb add chg; do caddy adapt --config "$c/$f.Caddyfile" --adapter caddyfile >"$c/$f.json" 2>/dev/null; done
+  for f in nb add chg; do "$caddy_pinned" adapt --config "$c/$f.Caddyfile" --adapter caddyfile >"$c/$f.json" 2>/dev/null; done
   python3 -I "$root_dir/caddy-config-diff.py" "$c/nb.json" "$c/add.json" >"$tmp/out" 2>&1 \
     && ok "C5 diff: only mpdash's vhost added -> PASS" || bad "C5: $(cat "$tmp/out")"
   if python3 -I "$root_dir/caddy-config-diff.py" "$c/nb.json" "$c/chg.json" >"$tmp/out" 2>&1; then bad "C6 a changed neighbour site passed"; else
@@ -350,7 +356,7 @@ if command -v curl >/dev/null 2>&1; then
   if python3 -I "$root_dir/caddy-config-diff.py" "$c/nb.json" "$c/nb.json" >"$tmp/out" 2>&1; then bad "C7 no addition passed"; else ok "C7 diff: nothing added (vhost not imported) -> FAIL"; fi
   # Nothing removed, but a handler added inside the neighbour's site: not mpdash's -> FAIL.
   { sed 's/respond "nb" 200/header X-Mpdash-Test 1\n\trespond "nb" 200/' "$c/nb.Caddyfile"; printf '\nimport mpdash.caddy\n'; } >"$c/inj.Caddyfile"
-  caddy adapt --config "$c/inj.Caddyfile" --adapter caddyfile >"$c/inj.json" 2>/dev/null
+  "$caddy_pinned" adapt --config "$c/inj.Caddyfile" --adapter caddyfile >"$c/inj.json" 2>/dev/null
   if python3 -I "$root_dir/caddy-config-diff.py" "$c/nb.json" "$c/inj.json" >"$tmp/out" 2>&1; then bad "C8 an addition inside the neighbour's site passed"; else
     grep -q 'is not mpdash' "$tmp/out" && ok "C8 diff: an added handler inside the neighbour's site (nothing removed) -> FAIL" || bad "C8: $(cat "$tmp/out")"
   fi
@@ -358,7 +364,7 @@ if command -v curl >/dev/null 2>&1; then
   # logs/logger_names/<mpdash host> to that server; it is mpdash's, not a change of the neighbour.
   printf 'nb.example.com {\n\tlog\n\treverse_proxy 127.0.0.1:9\n}\n' >"$c/nblog.Caddyfile"
   { cat "$c/nblog.Caddyfile"; printf '\nimport mpdash.caddy\n'; } >"$c/nblog-add.Caddyfile"
-  for f in nblog nblog-add; do caddy adapt --config "$c/$f.Caddyfile" --adapter caddyfile >"$c/$f.json" 2>/dev/null; done
+  for f in nblog nblog-add; do "$caddy_pinned" adapt --config "$c/$f.Caddyfile" --adapter caddyfile >"$c/$f.json" 2>/dev/null; done
   if python3 -I "$root_dir/caddy-config-diff.py" "$c/nblog.json" "$c/nblog-add.json" "$c/nblog.jsonl" >"$tmp/out" 2>&1 \
      && grep -q '"path": "/apps/http/servers/:443/logs/logger_names/mpdash.example.com"' "$c/nblog.jsonl"; then
     ok "C9 diff: neighbour site with \`log\` on mpdash's :443 server, only mpdash added -> PASS (logger_names/<mpdash host> is mpdash's)"
@@ -377,7 +383,7 @@ if command -v curl >/dev/null 2>&1; then
   printf '{\n\tadmin unix/%s\n\tauto_https off\n\thttp_port %s\n\thttps_port %s\n}\n\nhttp://127.0.0.1:%s {\n\trespond "nb" 200\n}\n' \
     "$a/a.sock" "$((ap + 1))" "$((ap + 2))" "$ap" >"$a/etc/Caddyfile"
   cp "$a/etc/Caddyfile" "$a/Caddyfile.orig"
-  XDG_DATA_HOME="$a/data" XDG_CONFIG_HOME="$a/config" caddy run --config "$a/etc/Caddyfile" --adapter caddyfile >"$a/caddy.log" 2>&1 &
+  XDG_DATA_HOME="$a/data" XDG_CONFIG_HOME="$a/config" "$caddy_pinned" run --config "$a/etc/Caddyfile" --adapter caddyfile >"$a/caddy.log" 2>&1 &
   acaddy=$!
   for _ in $(seq 1 50); do [ -S "$a/a.sock" ] && break; sleep 0.1; done
   cat >"$a/bin/systemctl" <<SHIM
@@ -385,7 +391,7 @@ if command -v curl >/dev/null 2>&1; then
 echo "systemctl \$*" >>"$a/calls"
 case "\$*" in
   *ExecReload*) echo "{ path=/usr/bin/caddy ; argv[]=/usr/bin/caddy reload --config $a/etc/Caddyfile --force ; }" ;;
-  "reload caddy") XDG_DATA_HOME="$a/data" XDG_CONFIG_HOME="$a/config" caddy reload --config "$a/etc/Caddyfile" --adapter caddyfile >>"$a/reload.log" 2>&1 ;;
+  "reload caddy") XDG_DATA_HOME="$a/data" XDG_CONFIG_HOME="$a/config" "$caddy_pinned" reload --config "$a/etc/Caddyfile" --adapter caddyfile >>"$a/reload.log" 2>&1 ;;
   *) printf 'MainPID=1\nExecMainStartTimestamp=Thu 2026-11-26 10:00:00 UTC\n' ;;
 esac
 SHIM
