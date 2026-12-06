@@ -6,18 +6,27 @@
 #
 # Usage: [MPDASH_CADDY_BIN=/path/caddy] deploy/shared/tests/test-mpdash-caddy-routes.sh
 #   check.sh passes the version of Ubuntu 24.04 (2.6.2, tests/caddy-pinned.sh); without MPDASH_CADDY_BIN
-#   the caddy in PATH is used (skip if none).
+#   the test fetches that pinned release itself (cached in MPDASH_TOOLS_CACHE) or fails, and never
+#   takes the caddy found in PATH: the host runs Caddy instances of its own. The test starts its own
+#   Caddy (`admin off`, own XDG dirs, ports from tests/lib-free-ports.sh).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 snippet="$here/../caddy/mpdash.caddy"
-caddy="${MPDASH_CADDY_BIN:-caddy}"
-command -v "$caddy" >/dev/null 2>&1 || { echo "SKIP: caddy not installed"; exit 0; }
+if [ -n "${MPDASH_CADDY_BIN:-}" ]; then
+  caddy="$MPDASH_CADDY_BIN"
+  command -v "$caddy" >/dev/null 2>&1 || { echo "FAIL: MPDASH_CADDY_BIN=$caddy is not an executable caddy"; exit 1; }
+else
+  caddy="$("$here/caddy-pinned.sh" 2.6.2)" \
+    || { echo "FAIL: pinned Caddy 2.6.2 not available (deploy/shared/tests/caddy-pinned.sh) – no fallback to the caddy in PATH"; exit 1; }
+fi
 command -v curl >/dev/null 2>&1 || { echo "SKIP: curl not installed"; exit 0; }
-echo "caddy: $("$caddy" version | cut -d' ' -f1)"
+echo "caddy: $("$caddy" version | cut -d' ' -f1) ($caddy)"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/mpdash-shared-caddy.XXXXXX")"
-base=$((40000 + RANDOM % 10000))
+# shellcheck source=../../tests/lib-free-ports.sh
+source "$here/../../tests/lib-free-ports.sh"
+base="$(free_port_base 5)"
 site=$base gw=$((base + 1)) api=$((base + 2)) mcp=$((base + 3)) web=$((base + 4))
 edge="edgetest$RANDOM$RANDOM$RANDOM"
 pid=""
