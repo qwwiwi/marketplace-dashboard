@@ -277,7 +277,18 @@ if rollback env FAKE_PGREP=0; then bad "RB4 root rollback ran while the user's D
 fi
 
 # --- phase3-caddy.sh check / caddy-config-diff.py with a real Caddy ------------
-if command -v caddy >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+# The live Caddy is the pinned 2.11.9 (MPDASH_CADDY_BIN, else fetched into MPDASH_TOOLS_CACHE), put
+# first in PATH for the scripts under test; the caddy of the host is never used.
+if [ -n "${MPDASH_CADDY_BIN:-}" ]; then
+  caddy_pinned="$MPDASH_CADDY_BIN"
+  [ -x "$caddy_pinned" ] || { echo "FAIL: MPDASH_CADDY_BIN=$caddy_pinned is not an executable caddy"; exit 1; }
+else
+  caddy_pinned="$("$here/../shared/tests/caddy-pinned.sh" 2.11.9)" \
+    || { echo "FAIL: pinned Caddy 2.11.9 not available (deploy/shared/tests/caddy-pinned.sh 2.11.9) – no fallback to the caddy in PATH"; exit 1; }
+fi
+PATH="$(dirname "$caddy_pinned"):$PATH"
+echo "caddy: $(caddy version | cut -d' ' -f1) ($(command -v caddy))"
+if command -v curl >/dev/null 2>&1; then
   c="$tmp/c"
   mkdir -p "$c/etc/sites" "$c/m1/stage" "$c/bin"
   cp "$here/../caddy/mpdash.caddy" "$c/m1/stage/mpdash.caddy"
@@ -285,7 +296,9 @@ if command -v caddy >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
   echo 203.0.113.7 >"$tmp/dns/mpdash.example.com"
   echo 203.0.113.7 >"$tmp/dns/mpdash-mcp.example.com"
   printf '2: eth0    inet 203.0.113.7/24 brd 203.0.113.255 scope global eth0\\       valid_lft forever preferred_lft forever\n2: eth0    inet6 2001:db8::7/64 scope global \\       valid_lft forever preferred_lft forever\n' >"$tmp/dns/ip.txt"
-  nb_port=$((40000 + RANDOM % 10000))
+  # shellcheck source=lib-free-ports.sh
+  source "$here/lib-free-ports.sh"
+  nb_port="$(free_port_base 1)"
   # "neighbour" Caddy: admin only on a unix socket, one site of its own.
   printf '{\n\tadmin unix/%s\n\tauto_https off\n}\n\nhttp://nb.example.invalid:%s {\n\trespond "nb" 200\n}\n' "$c/a.sock" "$nb_port" >"$c/etc/Caddyfile"
   XDG_DATA_HOME="$c/data" XDG_CONFIG_HOME="$c/config" caddy run --config "$c/etc/Caddyfile" --adapter caddyfile >"$c/caddy.log" 2>&1 &
@@ -360,7 +373,7 @@ if command -v caddy >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
   a="$tmp/a"
   mkdir -p "$a/etc/sites" "$a/m1/stage" "$a/bin"
   cp "$here/../caddy/mpdash.caddy" "$a/m1/stage/mpdash.caddy"
-  ap=$((40000 + RANDOM % 10000))
+  ap="$(free_port_base 3)"
   printf '{\n\tadmin unix/%s\n\tauto_https off\n\thttp_port %s\n\thttps_port %s\n}\n\nhttp://127.0.0.1:%s {\n\trespond "nb" 200\n}\n' \
     "$a/a.sock" "$((ap + 1))" "$((ap + 2))" "$ap" >"$a/etc/Caddyfile"
   cp "$a/etc/Caddyfile" "$a/Caddyfile.orig"

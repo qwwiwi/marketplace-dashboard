@@ -10,20 +10,26 @@
 #
 # Usage: [MPDASH_CADDY_BIN=/path/caddy] deploy/tests/test-caddy-routes.sh
 #   check.sh passes the pinned release (deploy/shared/tests/caddy-pinned.sh 2.11.9). Without
-#   MPDASH_CADDY_BIN the caddy in PATH is used (skipped if there is none).
+#   MPDASH_CADDY_BIN the test fetches that same pinned release itself (cached in
+#   MPDASH_TOOLS_CACHE) or fails; it never takes the caddy found in PATH, because a host runs a
+#   Caddy of its own (packaged 2.6.2, staging instances) that is not the version under test.
+#   The test starts its own Caddy with `admin off`, its own XDG dirs and ports from
+#   lib-free-ports.sh, so it neither touches nor collides with the Caddy instances of the host.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 snippet="${CADDY_SNIPPET:-$here/../caddy/mpdash.caddy}"
-caddy="${MPDASH_CADDY_BIN:-caddy}"
 required_minor="2.11"
-if ! command -v "$caddy" >/dev/null 2>&1; then
-  if [ -n "${MPDASH_CADDY_BIN:-}" ]; then echo "FAIL: MPDASH_CADDY_BIN=$caddy is not an executable caddy"; exit 1; fi
-  echo "SKIP: caddy not installed"; exit 0
+if [ -n "${MPDASH_CADDY_BIN:-}" ]; then
+  caddy="$MPDASH_CADDY_BIN"
+  command -v "$caddy" >/dev/null 2>&1 || { echo "FAIL: MPDASH_CADDY_BIN=$caddy is not an executable caddy"; exit 1; }
+else
+  caddy="$("$here/../shared/tests/caddy-pinned.sh" 2.11.9)" \
+    || { echo "FAIL: pinned Caddy 2.11.9 not available (deploy/shared/tests/caddy-pinned.sh 2.11.9) – no fallback to the caddy in PATH"; exit 1; }
 fi
 found="$("$caddy" version | cut -d' ' -f1)"
 case "$found" in
-  "v$required_minor".*) echo "caddy: $found" ;;
+  "v$required_minor".*) echo "caddy: $found ($caddy)" ;;
   *) echo "FAIL: needs Caddy $required_minor.x, found $found ($caddy) – deploy/shared/tests/caddy-pinned.sh 2.11.9 downloads the pinned release"; exit 1 ;;
 esac
 command -v curl >/dev/null 2>&1 || { echo "SKIP: curl not installed"; exit 0; }

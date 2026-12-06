@@ -26,7 +26,9 @@ command -v initdb >/dev/null 2>&1 || { echo "SKIP: no Postgres binaries (initdb)
 echo "postgres: $(postgres --version)"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/mpdash-dbtest.XXXXXX")"
-port=$((50000 + RANDOM % 10000))
+# shellcheck source=lib-free-ports.sh
+source "$here/lib-free-ports.sh"
+port="$(free_port_base 1)"
 cleanup() {
   # Keep the exit status: an aborted run (set -e / set -u) must not end with 0.
   local rc=$?

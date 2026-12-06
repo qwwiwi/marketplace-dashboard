@@ -6,7 +6,13 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
 failures=0
-step() { echo; echo "== $*"; }
+# Every step's wall time is kept and listed at the end (slowest first): a slow run shows where.
+step_name="" step_began=$SECONDS timings=()
+end_step() {
+  if [ -n "$step_name" ]; then timings+=("$((SECONDS - step_began))s  $step_name"); fi
+  step_name=""
+}
+step() { end_step; step_name="$*"; step_began=$SECONDS; echo; echo "== $*"; }
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
 skip() { echo "SKIP: $*"; }
@@ -162,7 +168,8 @@ else
   fail "pinned Caddy 2.11.9 not available (deploy/shared/tests/caddy-pinned.sh 2.11.9) – deploy/caddy/mpdash.caddy untested on the version it is written for"
   caddy211=""
 fi
-if deploy/tests/test-caddy-version-guard.sh; then pass "test-caddy-version-guard (the route test refuses another Caddy version)"; else fail "test-caddy-version-guard"; fi
+if deploy/tests/test-caddy-version-guard.sh; then pass "test-caddy-version-guard (the route tests refuse another Caddy version and never take the caddy in PATH)"; else fail "test-caddy-version-guard"; fi
+if deploy/tests/test-free-ports.sh; then pass "test-free-ports (test ports: bind-probed, below the ephemeral range, one picker for all tests)"; else fail "test-free-ports"; fi
 
 step "shared-host variant deploy/shared: compose rules, scripts on a fake host, Caddy routes"
 if deploy/shared/tests/test-compose-static.sh; then pass "test-compose-static"; else fail "test-compose-static"; fi
@@ -229,7 +236,7 @@ if deploy/tests/test-docker-scripts.sh; then pass "test-docker-scripts"; else fa
 step "root scripts: gateway socket publication, phase scripts (fake root)"
 # phase3-caddy.sh is checked against a live Caddy 2.11 (admin endpoint answers), so the test gets the pinned one.
 if [ -n "$caddy211" ]; then
-  if PATH="$(dirname "$caddy211"):$PATH" deploy/tests/test-root-scripts.sh; then pass "test-root-scripts (caddy 2.11.9)"; else fail "test-root-scripts"; fi
+  if MPDASH_CADDY_BIN="$caddy211" deploy/tests/test-root-scripts.sh; then pass "test-root-scripts (caddy 2.11.9)"; else fail "test-root-scripts"; fi
 else
   fail "test-root-scripts: pinned Caddy 2.11.9 not available"
 fi
@@ -359,6 +366,10 @@ fi
 tracked_env="$(git ls-files | grep -E '(^|/)\.env$|\.key$|\.pem$|(^|/)secrets/' || true)"
 if [ -z "$tracked_env" ]; then pass "no .env/.key/.pem/secrets/ tracked"; else fail "tracked secret-like files: $tracked_env"; fi
 
+end_step
+echo
+echo "== time per step, slowest first (total ${SECONDS}s)"
+printf '%s\n' "${timings[@]}" | sort -rn | head -12 || true
 echo
 if [ "$failures" -eq 0 ]; then
   echo "check.sh: PASS"

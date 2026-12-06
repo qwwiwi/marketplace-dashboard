@@ -2,8 +2,9 @@
 # deploy/caddy/mpdash.caddy uses {client_ip} (Caddy >= 2.7) and is routed on Caddy 2.11
 # (deploy/tests/test-caddy-routes.sh). On another version the route test must stop at once
 # with a message that names the versions, not report misleading route failures. Fake `caddy`
-# binaries answer only `version`; no network, no real Caddy needed. Also checks the port picker
-# (lib-free-ports.sh) the route test uses: a busy port must not be handed out.
+# binaries answer only `version`. The last checks run the route tests for real, without
+# MPDASH_CADDY_BIN: they must take the pinned release (fetched once by caddy-pinned.sh), not the
+# caddy in PATH. The port picker has its own test, test-free-ports.sh.
 #
 # Usage: deploy/tests/test-caddy-version-guard.sh
 set -euo pipefail
@@ -49,25 +50,25 @@ rc=0
 out="$(MPDASH_CADDY_BIN="$tmp/no-such-caddy" "$here/test-caddy-routes.sh" 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ] && [[ "$out" == *"$tmp/no-such-caddy"* ]]; then ok "a missing Caddy binary: the test fails and names the path"; else bad "a missing binary is not reported: rc=$rc $out"; fi
 
-# The route test serves on a block of ports; on a busy host a random block may hit a listener.
-# shellcheck source=lib-free-ports.sh
-source "$here/lib-free-ports.sh"
-python3 -I -c '
-import socket, sys, time
-s = socket.socket()
-s.bind(("0.0.0.0", int(sys.argv[1])))
-s.listen(1)
-print("up", flush=True)
-time.sleep(30)
-' 45002 >"$tmp/listener.out" &
-listener=$!
-for _ in $(seq 1 50); do grep -q up "$tmp/listener.out" && break; sleep 0.1; done
-got="$(MPDASH_TEST_PORT_BASE=45000 free_port_base 4)"
-if [ "$got" != "45000" ] && [ -n "$got" ]; then ok "free_port_base: a busy port (45002) in the first block is skipped (got $got)"; else bad "free_port_base handed out a block with a busy port: '$got'"; fi
-kill "$listener" 2>/dev/null || true
-wait "$listener" 2>/dev/null || true
-got="$(MPDASH_TEST_PORT_BASE=45000 free_port_base 4)"
-if [ "$got" = "45000" ]; then ok "free_port_base: a free block is taken as asked"; else bad "free_port_base: free block not taken: '$got'"; fi
+# Without MPDASH_CADDY_BIN the route tests take the pinned release (caddy-pinned.sh), never the
+# caddy that happens to be first in PATH: a host runs its own Caddy (packaged 2.6.2 or other).
+# The decoys in PATH answer `version` with the wrong version and exit 99 for anything else.
+mkdir -p "$tmp/decoy"
+cp "$old" "$tmp/decoy/caddy"
+rc=0
+out="$(env -u MPDASH_CADDY_BIN PATH="$tmp/decoy:$PATH" "$here/test-caddy-routes.sh" 2>&1)" || rc=$?
+case "$out" in
+  *"caddy: v2.11."*"caddy-2.11.9"*) ok "no MPDASH_CADDY_BIN: the route test ran on the pinned 2.11 and not on the caddy in PATH" ;;
+  *) bad "no MPDASH_CADDY_BIN: the pinned 2.11 was not used (rc=$rc): $(tail -5 <<<"$out")" ;;
+esac
+if [ "$rc" -eq 0 ]; then ok "no MPDASH_CADDY_BIN: the route test passes on the pinned release next to a foreign caddy"; else bad "no MPDASH_CADDY_BIN: the route test failed (rc=$rc)"; fi
+rc=0
+out="$(env -u MPDASH_CADDY_BIN PATH="$tmp/decoy:$PATH" "$here/../shared/tests/test-mpdash-caddy-routes.sh" 2>&1)" || rc=$?
+case "$out" in
+  *"caddy: v2.6.2 "*"caddy-2.6.2"*) ok "no MPDASH_CADDY_BIN: the shared-host route test ran on the pinned 2.6.2 binary" ;;
+  *) bad "no MPDASH_CADDY_BIN: the shared-host route test did not use the pinned 2.6.2 (rc=$rc): $(tail -5 <<<"$out")" ;;
+esac
+if [ "$rc" -eq 0 ]; then ok "no MPDASH_CADDY_BIN: the shared-host route test passes next to a foreign caddy"; else bad "no MPDASH_CADDY_BIN: the shared-host route test failed (rc=$rc)"; fi
 
 echo "---"
 if [ "$failures" -eq 0 ]; then echo "test-caddy-version-guard: PASS"; else echo "test-caddy-version-guard: FAIL ($failures)"; exit 1; fi
