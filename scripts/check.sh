@@ -176,6 +176,7 @@ else
   caddy211=""
 fi
 if deploy/tests/test-caddy-version-guard.sh; then pass "test-caddy-version-guard (the route tests refuse another Caddy version and never take the caddy in PATH)"; else fail "test-caddy-version-guard"; fi
+if deploy/tests/test-caddy-pinned.sh; then pass "test-caddy-pinned (cached Caddy binary is checked against its pinned sha256; a swapped executable is refetched)"; else fail "test-caddy-pinned"; fi
 if deploy/tests/test-free-ports.sh; then pass "test-free-ports (test ports: bind-probed, below the ephemeral range, one picker for all tests)"; else fail "test-free-ports"; fi
 
 step "shared-host variant deploy/shared: compose rules, scripts on a fake host, Caddy routes"
