@@ -38,8 +38,7 @@ esac
 
 umask 077
 if [ -e "$MPDASH_BACKUP_DIR" ] || [ -L "$MPDASH_BACKUP_DIR" ]; then
-  [ -d "$MPDASH_BACKUP_DIR" ] && [ ! -L "$MPDASH_BACKUP_DIR" ] && [ -O "$MPDASH_BACKUP_DIR" ] \
-    || die "MPDASH_BACKUP_DIR must be a directory of $(id -un), not a symlink: $MPDASH_BACKUP_DIR"
+  if ! { [ -d "$MPDASH_BACKUP_DIR" ] && [ ! -L "$MPDASH_BACKUP_DIR" ] && [ -O "$MPDASH_BACKUP_DIR" ]; }; then die "MPDASH_BACKUP_DIR must be a directory of $(id -un), not a symlink: $MPDASH_BACKUP_DIR"; fi
 else
   mkdir -p "$MPDASH_BACKUP_DIR"
 fi
@@ -65,7 +64,7 @@ mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 if [ $# -ge 1 ]; then
   dump="$1"
   [ -e "$dump" ] || die "dump file not found: $dump"
-  [ ! -L "$dump" ] && [ -f "$dump" ] || die "dump must be a regular file, not a symlink: $dump"
+  if ! { [ ! -L "$dump" ] && [ -f "$dump" ]; }; then die "dump must be a regular file, not a symlink: $dump"; fi
   [ -O "$dump" ] || die "dump is not owned by $(id -un): $dump"
   (( (8#$(mode_of "$dump") & 8#022) == 0 )) || die "dump is writable by group or others: $dump"
   if [ "$MPDASH_DB_MODE" = "direct" ]; then
@@ -79,7 +78,7 @@ if [ $# -ge 1 ]; then
     *.age)
       id_file="${MPDASH_AGE_IDENTITY:-}"
       [ -n "$id_file" ] || die "encrypted dump: set MPDASH_AGE_IDENTITY to the age key where the private key lives (never on the server)"
-      [ ! -L "$id_file" ] && [ -f "$id_file" ] && [ -O "$id_file" ] || die "MPDASH_AGE_IDENTITY must be a regular file of $(id -un): $id_file"
+      if ! { [ ! -L "$id_file" ] && [ -f "$id_file" ] && [ -O "$id_file" ]; }; then die "MPDASH_AGE_IDENTITY must be a regular file of $(id -un): $id_file"; fi
       (( (8#$(mode_of "$id_file") & 8#077) == 0 )) || die "age key is readable or writable by group or others: $id_file"
       command -v age >/dev/null 2>&1 || die "age not found in PATH"
       require_free_space "$MPDASH_BACKUP_DIR" "$(file_kb "$dump")" "restore drill (decrypt)"

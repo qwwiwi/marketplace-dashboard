@@ -108,7 +108,7 @@ put_secret() {
 # cannot belong to two uids); kept in sync on every run.
 copied_secret() {
   local p="$MPDASH_SECRETS_DIR/$1" src="$MPDASH_SECRETS_DIR/$2" tmp
-  [ -s "$src" ] && [ ! -L "$src" ] || die "owner secret $2 missing, empty or a symlink (docs/deploy-shared.md step 3)"
+  if ! { [ -s "$src" ] && [ ! -L "$src" ]; }; then die "owner secret $2 missing, empty or a symlink (docs/deploy-shared.md step 3)"; fi
   tmp="$(mktemp "$MPDASH_SECRETS_DIR/.$1.XXXXXX")"
   cat "$src" >"$tmp"
   if [ -f "$p" ] && cmp -s "$tmp" "$p"; then rm -f "$tmp"; else put_in_place "$tmp" "$p"; log "wrote $p"; fi
@@ -187,7 +187,7 @@ if [ -n "$images_tar" ]; then
   set_env MPDASH_APP_TAG "${BASH_REMATCH[1]}"
 fi
 tag="$(env_value MPDASH_APP_TAG)"
-[ "$tag" != "CHANGE_ME_BUILD_TAG" ] && [ -n "$tag" ] || die "no app image tag: pass --images mpdash-app-<tag>.tar"
+if ! { [ "$tag" != "CHANGE_ME_BUILD_TAG" ] && [ -n "$tag" ]; }; then die "no app image tag: pass --images mpdash-app-<tag>.tar"; fi
 # Edge secret: Caddy sends it (caddy-add.sh), api / mcp / web answer 404 without it.
 if ! grep -qE '^MPDASH_EDGE_SECRET=[A-Za-z0-9]{32,}$' "$MPDASH_ENV_FILE"; then
   set_env MPDASH_EDGE_SECRET "$(openssl rand -hex 32)"
@@ -211,7 +211,7 @@ host_lock
 if [ -n "$images_tar" ]; then
   want="$(awk '{print $1; exit}' "$images_tar.sha256")"
   got="$(sha256_file "$images_tar")"
-  [ -n "$want" ] && [ "$want" = "$got" ] || die "sha256 of $images_tar does not match $images_tar.sha256"
+  if ! { [ -n "$want" ] && [ "$want" = "$got" ]; }; then die "sha256 of $images_tar does not match $images_tar.sha256"; fi
   # Only the expected image: manifest.json (and the OCI index, if any) must name exactly
   # mpdash-app:<tag>, and `docker image load` must report exactly that.
   python3 -I "$MPDASH_SHARED_DIR/image-tar-check.py" "$images_tar" "mpdash-app:$tag" \
@@ -250,8 +250,7 @@ if [ -z "$(ls -A "$cfg")" ]; then
   mkdir -m 700 "$cfg.new"
   docker run --rm --network none --log-driver none --entrypoint tar "$db_image" -C /etc/postgresql-custom -cf - . \
     | tar -C "$cfg.new" --numeric-owner -xpf -
-  [ -f "$cfg.new/supautils.conf" ] && [ -f "$cfg.new/read-replica.conf" ] && [ -d "$cfg.new/conf.d" ] \
-    || die "seeding $cfg from $db_image failed (supautils.conf / read-replica.conf / conf.d missing)"
+  if ! { [ -f "$cfg.new/supautils.conf" ] && [ -f "$cfg.new/read-replica.conf" ] && [ -d "$cfg.new/conf.d" ]; }; then die "seeding $cfg from $db_image failed (supautils.conf / read-replica.conf / conf.d missing)"; fi
   rmdir "$cfg"
   mv "$cfg.new" "$cfg"
   log "seeded $cfg from $db_image"

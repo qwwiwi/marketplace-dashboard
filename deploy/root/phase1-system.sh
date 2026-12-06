@@ -48,7 +48,7 @@ step_reserve() {
   local mem_mb ncpu avail_kb
   mem_mb="$(awk '$1 == "MemTotal:" {print int($2 / 1024)}' "${MPDASH_PROC_MEMINFO:-/proc/meminfo}")"
   ncpu="$(nproc)"
-  [[ "$mem_mb" =~ ^[0-9]+$ ]] && [[ "$ncpu" =~ ^[0-9]+$ ]] || stop "cannot read RAM / CPU count"
+  if ! { [[ "$mem_mb" =~ ^[0-9]+$ ]] && [[ "$ncpu" =~ ^[0-9]+$ ]]; }; then stop "cannot read RAM / CPU count"; fi
   [ "$ncpu" -ge 4 ] || stop "$ncpu cores: half of them does not fit the limits of compose.yml"
   [ $((mem_mb - MPDASH_MEM_MAX_MB)) -ge "$MPDASH_NB_RESERVE_MEM_MB" ] \
     || stop "RAM ${mem_mb} MiB - mpdash MemoryMax ${MPDASH_MEM_MAX_MB} MiB < neighbour reserve ${MPDASH_NB_RESERVE_MEM_MB} MiB"
@@ -94,8 +94,7 @@ step_volume() {
   journal_add unit "$mount_unit" enabled
   local src
   src="$(findmnt -rno SOURCE -T "$MPDASH_DATA_DIR")"
-  [[ "$src" =~ ^/dev/loop[0-9]+$ ]] && [ "$(findmnt -rno TARGET -T "$MPDASH_DATA_DIR")" = "$MPDASH_DATA_DIR" ] \
-    || stop "$MPDASH_DATA_DIR is not mounted from a loop device ($src)"
+  if ! { [[ "$src" =~ ^/dev/loop[0-9]+$ ]] && [ "$(findmnt -rno TARGET -T "$MPDASH_DATA_DIR")" = "$MPDASH_DATA_DIR" ]; }; then stop "$MPDASH_DATA_DIR is not mounted from a loop device ($src)"; fi
   new_dir "$MPDASH_DATA_DIR/docker" 700 "$MPDASH_USER:$MPDASH_USER"
   new_dir "$MPDASH_DATA_DIR/backups" 700 "$MPDASH_USER:$MPDASH_USER"
   chown -- "$MPDASH_USER:$MPDASH_USER" "$MPDASH_DATA_DIR" && chmod 700 "$MPDASH_DATA_DIR"
@@ -234,7 +233,7 @@ step_gateway() {
 
 step_egress() {  # only if preflight.sh found a reachable neighbour listener
   need MPDASH_NB_ADDRS4 MPDASH_NB_PORTS
-  [[ "$MPDASH_NB_ADDRS4" =~ ^[0-9.,/]+$ ]] && [[ "$MPDASH_NB_PORTS" =~ ^[0-9,]+$ ]] || stop "MPDASH_NB_ADDRS4 / MPDASH_NB_PORTS malformed"
+  if ! { [[ "$MPDASH_NB_ADDRS4" =~ ^[0-9.,/]+$ ]] && [[ "$MPDASH_NB_PORTS" =~ ^[0-9,]+$ ]]; }; then stop "MPDASH_NB_ADDRS4 / MPDASH_NB_PORTS malformed"; fi
   ! nft list table inet mpdash_m1 >/dev/null 2>&1 || stop "nftables table inet mpdash_m1 already exists"
   local rendered="$MPDASH_M1_DIR/mpdash-egress.nft"
   sed -e "s|@NB_ADDRS4@|$MPDASH_NB_ADDRS4|" -e "s|@NB_PORTS@|$MPDASH_NB_PORTS|g" "$MPDASH_STAGE_DIR/mpdash-egress.nft.in" >"$rendered"

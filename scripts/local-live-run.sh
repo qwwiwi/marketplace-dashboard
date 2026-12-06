@@ -37,7 +37,7 @@ dir="" key_file="" days=30 backfill_from="" stop=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir | --key-file | --days | --backfill-from)
-      [ $# -ge 2 ] && [ -n "$2" ] || usage_error "$1 needs a value"
+      if ! { [ $# -ge 2 ] && [ -n "$2" ]; }; then usage_error "$1 needs a value"; fi
       case "$1" in
         --dir) dir="$2" ;;
         --key-file) key_file="$2" ;;
@@ -57,8 +57,7 @@ done
 today=""
 if [ "$stop" -eq 0 ]; then
   [ -n "$key_file" ] || usage_error "--key-file is required"
-  [ -f "$key_file" ] && [ -r "$key_file" ] && [ -s "$key_file" ] \
-    || usage_error "--key-file: no readable non-empty file there"
+  if ! { [ -f "$key_file" ] && [ -r "$key_file" ] && [ -s "$key_file" ]; }; then usage_error "--key-file: no readable non-empty file there"; fi
   [[ "$days" =~ ^[1-9][0-9]{0,3}$ ]] || usage_error "--days must be a number from 1 to 9999"
   command -v node >/dev/null 2>&1 || { echo "ERROR: node (>= 22.18) not found" >&2; exit 1; }
   # Moscow date (UTC+3, no daylight saving), as the worker counts days.
@@ -96,7 +95,7 @@ if [ -z "${PG_BIN:-}" ]; then
     if [ -x "$d/initdb" ]; then PG_BIN="$d"; break; fi
   done
 fi
-[ -n "${PG_BIN:-}" ] && [ -x "$PG_BIN/initdb" ] || die "Postgres 17 binaries not found (set PG_BIN)"
+if ! { [ -n "${PG_BIN:-}" ] && [ -x "$PG_BIN/initdb" ]; }; then die "Postgres 17 binaries not found (set PG_BIN)"; fi
 export PATH="$PG_BIN:$PATH"
 [[ "$(postgres --version)" == *" 17."* ]] || die "Postgres 17 is needed, found: $(postgres --version)"
 
@@ -106,7 +105,7 @@ cluster_running() { pg_ctl -D "$data" status >/dev/null 2>&1; }
 
 # --- stop -------------------------------------------------------------------------------
 if [ "$stop" -eq 1 ]; then
-  [ -f "$marker" ] && [ -f "$data/PG_VERSION" ] || die "no cluster of this script in $dir"
+  if ! { [ -f "$marker" ] && [ -f "$data/PG_VERSION" ]; }; then die "no cluster of this script in $dir"; fi
   if cluster_running; then
     pg_ctl -D "$data" -m fast -w stop >/dev/null
     log "cluster stopped, data and secrets kept in $dir"
@@ -120,7 +119,7 @@ key_file="$(real_path "$key_file")"
 
 # --- directory --------------------------------------------------------------------------
 if [ -e "$dir" ]; then
-  [ -d "$dir" ] && [ -O "$dir" ] || die "$dir is not a directory of $(id -un)"
+  if ! { [ -d "$dir" ] && [ -O "$dir" ]; }; then die "$dir is not a directory of $(id -un)"; fi
   if [ ! -f "$marker" ] && [ -n "$(ls -A "$dir")" ]; then
     die "$dir is not empty and was not created by this script"
   fi
@@ -153,7 +152,7 @@ else
     sock="/tmp/mpdash-live-$(id -u)-$(printf '%s' "$dir" | cksum | cut -d' ' -f1)"
   fi
   mkdir -p "$sock"
-  [ ! -L "$sock" ] && [ -O "$sock" ] || die "socket dir $sock is not a directory of $(id -un)"
+  if ! { [ ! -L "$sock" ] && [ -O "$sock" ]; }; then die "socket dir $sock is not a directory of $(id -un)"; fi
   chmod 700 "$sock"
 
   port=""

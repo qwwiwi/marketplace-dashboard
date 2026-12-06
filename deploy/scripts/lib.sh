@@ -139,7 +139,7 @@ require_rootless_docker() {
   fi
   [ "$DOCKER_HOST" = "$want" ] || die "DOCKER_HOST must be $want (now: $DOCKER_HOST)"
   local sock="${want#unix://}"
-  [ -S "$sock" ] && [ -O "$sock" ] || die "DOCKER_HOST socket $sock is not a socket owned by $(id -un)"
+  if ! { [ -S "$sock" ] && [ -O "$sock" ]; }; then die "DOCKER_HOST socket $sock is not a socket owned by $(id -un)"; fi
   command -v docker >/dev/null 2>&1 || die "docker not found in PATH"
   local opts
   opts="$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null)" \

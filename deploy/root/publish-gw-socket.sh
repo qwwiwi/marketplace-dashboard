@@ -28,11 +28,9 @@ cuid="$(caddy_uid)" || stop "user $MPDASH_CADDY_USER not found"
 [[ "$cuid" =~ ^[0-9]+$ ]] || stop "user $MPDASH_CADDY_USER has no numeric uid"
 
 # The dirs as phase 1 made them (owner, type, one file system for the hard link).
-[ -d "$pub" ] && [ ! -L "$pub" ] && [ "$(stat -c '%u' -- "$pub")" = "$MPDASH_GW_PUBLIC_UID" ] \
-  || stop "$pub is not a plain dir of uid $MPDASH_GW_PUBLIC_UID"
+if ! { [ -d "$pub" ] && [ ! -L "$pub" ] && [ "$(stat -c '%u' -- "$pub")" = "$MPDASH_GW_PUBLIC_UID" ]; }; then stop "$pub is not a plain dir of uid $MPDASH_GW_PUBLIC_UID"; fi
 [ "$(acl_of "$pub" || true)" = "$(gw_public_acl "$cuid")" ] || stop "ACL of $pub differs from phase 1"
-[ -d "$priv" ] && [ ! -L "$priv" ] && [ "$(stat -c '%u' -- "$priv")" = "$MPDASH_UID" ] \
-  || stop "$priv is not a plain dir of uid $MPDASH_UID"
+if ! { [ -d "$priv" ] && [ ! -L "$priv" ] && [ "$(stat -c '%u' -- "$priv")" = "$MPDASH_UID" ]; }; then stop "$priv is not a plain dir of uid $MPDASH_UID"; fi
 [ "$(stat -c '%d' -- "$pub")" = "$(stat -c '%d' -- "$priv")" ] || stop "$pub and $priv are on different file systems"
 
 tmp="$pub/.gw.sock.new.$$"
@@ -40,13 +38,13 @@ absent "$tmp"
 trap 'rm -f -- "$tmp"' EXIT
 ln -P -T -- "$priv/gw.sock" "$tmp" 2>/dev/null || stop "no $priv/gw.sock to publish (is api-gw running?)"
 IFS='|' read -r t_type t_uid t_ino <<<"$(stat -c '%F|%u|%i' -- "$tmp")"
-[ "$t_type" = "socket" ] && [ ! -L "$tmp" ] || stop "$priv/gw.sock is a $t_type, not a socket – not published"
+if ! { [ "$t_type" = "socket" ] && [ ! -L "$tmp" ]; }; then stop "$priv/gw.sock is a $t_type, not a socket – not published"; fi
 [ "$t_uid" = "$MPDASH_UID" ] || stop "$priv/gw.sock belongs to uid $t_uid, not $MPDASH_UID – not published"
 [ "$(acl_of "$tmp" || true)" = "$(gw_socket_acl "$cuid")" ] || stop "ACL of $priv/gw.sock is not u:caddy:rw- only – not published"
 mv -T -f -- "$tmp" "$pub/gw.sock"
 trap - EXIT
 IFS='|' read -r p_type p_ino <<<"$(stat -c '%F|%i' -- "$pub/gw.sock")"
-[ "$p_type" = "socket" ] && [ "$p_ino" = "$t_ino" ] || stop "$pub/gw.sock is not the checked socket inode $t_ino"
+if ! { [ "$p_type" = "socket" ] && [ "$p_ino" = "$t_ino" ]; }; then stop "$pub/gw.sock is not the checked socket inode $t_ino"; fi
 journal_has socket "$pub/gw.sock" || journal_add socket "$pub/gw.sock"
 say "published $pub/gw.sock -> inode $t_ino of $priv/gw.sock"
 
