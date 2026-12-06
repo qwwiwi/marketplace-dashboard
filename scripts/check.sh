@@ -254,6 +254,12 @@ if command -v node >/dev/null 2>&1; then
     echo "npm ci in apps/worker"
     npm ci --prefix apps/worker --no-audit --no-fund >/dev/null || { fail "npm ci apps/worker"; worker_ok=0; }
   fi
+  # The worker type-checks packages/queries, whose zod comes from the root workspaces: on a fresh
+  # checkout the later root `npm ci` is too late ("Cannot find module 'zod'").
+  if [ ! -d node_modules ]; then
+    echo "npm ci (root workspaces: packages/queries needs zod for the worker typecheck)"
+    npm ci --no-audit --no-fund >/dev/null || { fail "npm ci (root workspaces)"; worker_ok=0; }
+  fi
   if [ "$worker_ok" -eq 1 ]; then
     if (cd apps/worker && ./node_modules/.bin/tsc --noEmit -p .); then pass "worker typecheck (strict)"; else fail "worker typecheck"; fi
     if (cd apps/worker && ./node_modules/.bin/vitest run); then pass "worker tests"; else fail "worker tests"; fi

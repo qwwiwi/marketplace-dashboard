@@ -30,6 +30,7 @@ cleanup() {
   while IFS= read -r version; do
     "$PG_BIN/pg_ctl" -D "$(dirname "$version")" -m immediate stop >/dev/null 2>&1 || true
   done < <(find "$tmp" -path '*/data/PG_VERSION')
+  if [ -n "${holder:-}" ]; then kill "$holder" 2>/dev/null || true; fi
   rm -rf "$tmp"
   if [ "$rc" -ne 0 ]; then echo "test-local-live-run: ABORTED (exit $rc)"; fi
   exit "$rc"
@@ -100,7 +101,33 @@ run_live "$tmp/foreign.out" --dir "$tmp/foreign" --key-file "$keyfile"
 # --- T3 first run: bootstrap, every job, backfill, summary -------------------------------
 today="$(node -e 'process.stdout.write(new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10))')"
 first="$tmp/run1.out"
+# The run starts on a port file naming a port that nothing listens on but that cannot be bound (a
+# connect() sees it closed; this is how a port held by an outgoing connection looks to the
+# script): it must pick another port, and from below the ephemeral range (the kernel hands
+# out 32768-60999 to outgoing connections, so random ports up there fail to bind now and then).
+# shellcheck source=../../deploy/tests/lib-free-ports.sh
+source "$repo/deploy/tests/lib-free-ports.sh"
+held_port="$(free_port_base 1)"
+python3 -I -c '
+import socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", int(sys.argv[1])))
+print("up", flush=True)
+time.sleep(600)
+' "$held_port" >"$tmp/holder.out" &
+holder=$!
+for _ in $(seq 1 50); do grep -q up "$tmp/holder.out" && break; sleep 0.1; done
+mkdir -p "$live"
+chmod 700 "$live"
+: >"$live/.mpdash-live"
+echo "$held_port" >"$live/port"
 MPDASH_LIVE_BACKFILL_JOBS="wb.orders" run_live "$first" --dir "$live" --key-file "$keyfile" --days 3 --backfill-from "$today"
+kill "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+picked="$(cat "$live/port" 2>/dev/null || true)"
+[[ "$picked" =~ ^[0-9]+$ ]] && [ "$picked" != "$held_port" ] && [ "$picked" -ge 20000 ] && [ "$picked" -lt 32768 ] \
+  && ok "T3g a port that cannot be bound is not kept; the pick is in 20000-32767 (held $held_port, got $picked)" \
+  || bad "T3g held port $held_port, port file '$picked' (want another port in 20000-32767)"
 [ "$rc" -eq 3 ] && ok "T3a failed jobs: exit 3" || { bad "T3a exit $rc"; cat "$first"; }
 wb_jobs=(orders sales order_feed stocks ads ad_costs finance storage returns cards prices feedbacks)
 missing=""

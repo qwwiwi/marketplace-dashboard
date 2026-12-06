@@ -157,11 +157,28 @@ else
 
   port=""
   if [ -f "$dir/port" ]; then port="$(<"$dir/port")"; fi
+  # A port is free when the server can bind it: a connect() probe misses ports held by outgoing
+  # connections (nothing listens there, the bind still fails). The kernel hands 32768-60999 out
+  # to outgoing connections, so new ports come from 20000-32767.
+  port_is_bindable() {
+    python3 -I -c '
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind(("127.0.0.1", int(sys.argv[1])))
+    s.listen(1)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+' "$1"
+  }
   tries=0
-  until [[ "$port" =~ ^[0-9]+$ ]] && [[ "$(tcp_probe 127.0.0.1 "$port")" == closed:* ]]; do
+  until [[ "$port" =~ ^[0-9]+$ ]] && port_is_bindable "$port"; do
     tries=$((tries + 1))
     [ "$tries" -le 20 ] || die "no free local port found"
-    port=$((50000 + RANDOM % 10000))
+    port=$((20000 + RANDOM % 12768))
   done
   echo "$port" >"$dir/port"
 
