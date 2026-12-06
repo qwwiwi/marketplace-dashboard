@@ -29,7 +29,9 @@ esac
 command -v curl >/dev/null 2>&1 || { echo "SKIP: curl not installed"; exit 0; }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/mpdash-caddytest.XXXXXX")"
-base=$((40000 + RANDOM % 10000))
+# shellcheck source=lib-free-ports.sh
+source "$here/lib-free-ports.sh"
+base="$(free_port_base 4)"
 site_port=$base web_port=$((base + 2)) api_port=$((base + 3))
 # api-gw is reached only over its unix socket (deploy/compose.yml); the stub listens on one.
 gw_sock="$tmp/gw.sock"
